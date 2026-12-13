@@ -1,17 +1,19 @@
 /**
- * index.ts — DSH plugin that drives a UE 5.8 editor through the editor process's own MCP server.
+ * index.ts — DSH plugin that drives a UE 5.9 editor through the editor process's own MCP server.
  *
  * Architecture (deliberate, see README): DSH tool plugin → HTTP → in-editor MCP endpoint.
  * The engine already runs an FHttpServerModule router inside the editor
  * (ModelContextProtocolServer::StartServer), so this plugin is a client only. It never starts a
  * stdio MCP child process, never opens its own TCP listener, and never ships C++ or Python: the
- * Python that EditorToolset's toolsets use executes inside the editor, not here.
+ * Python that the toolset plugins use executes inside the editor, not here.
  *
  * Lifecycle contract honoured here:
  *   - `apply` is synchronous and does no network I/O; the endpoint is discovered on the first
  *     tool call, so a stopped editor never blocks plugin load.
  *   - Every registration (each tool, the optional mirror, and the request aborter) is created
  *     inside `ctx.effect`, so unload/HMR removes them and aborts anything in flight.
+ *   - Unload also sends one best-effort `DELETE` for the live MCP session, so a DSH restart does
+ *     not leave a dead session behind in the editor.
  */
 
 import { connectToEditor, discoverEndpoints,                                            } from './ue-endpoint.js'
@@ -25,7 +27,11 @@ export const name = 'ue5'
 /** The one hard service dependency: the tool registry. */
 export const inject = ['tools']         
 
-const DEFAULT_TIMEOUT_MS = 15_000
+/**
+ * 5.9 editor work routinely outruns 15s: `StartPIE` alone carries a 30s budget, and compile or
+ * Live Coding tool calls sit in the same range. `ue_call.timeout_ms` overrides this per call.
+ */
+const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MIRROR_LIMIT = 32
 
 /** Raw configuration as written in `cordis.patch.yml`. */
@@ -42,7 +48,7 @@ const DEFAULT_MIRROR_LIMIT = 32
                          
                                                         
                   
-                                                            
+                                                                                                        
                            
                                                                                                     
                          
@@ -148,6 +154,9 @@ class EditorBridge                     {
 
   /** Abort every in-flight request; called from the plugin's effect disposer. */
   dispose()       {
+    // Best effort and deliberately not awaited: the disposer is synchronous, and the DELETE has
+    // its own 2s budget so it survives the abort below.
+    void this.cached?.client.terminate()
     this.cached = undefined
     this.pending = undefined
     this.aborter.abort(new Error('ue5 plugin unloaded'))
@@ -373,6 +382,8 @@ export function apply(ctx               , config          )       {
   }
   bridge.onToolsListed = (tools) => {
     if (!resolved.mirrorTools || resolved.mirrorLimit === 0) return
+    // Only non-meta tools are mirrored: the four tool-search meta-tools already have first-class
+    // `ue_*` equivalents, and mirroring them again would just duplicate the dispatcher.
     const native = tools.filter((tool) => !META_TOOL_NAMES.has(tool.name)).slice(0, resolved.mirrorLimit)
     const wanted = new Set(native.map((tool) => `ue_tool_${tool.name.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase()}`))
     for (const [mirroredName, dispose] of [...mirrorDisposers]) {
@@ -401,7 +412,11 @@ export function apply(ctx               , config          )       {
   })
 
   // 2. The fixed tool surface. One effect per tool so a partial failure removes only that tool.
-  const definitions = createToolDefinitions(bridge, { maxResultChars: resolved.maxResultChars })
+  const definitions = createToolDefinitions(bridge, {
+    maxResultChars: resolved.maxResultChars,
+    // Reported by ue_list_tools: the mirrors that exist right now, not the ones that could.
+    mirroredNames: () => [...mirrorDisposers.keys()].sort(),
+  })
   for (const definition of definitions) {
     ctx.effect(() => ctx.tools.register(definition))
   }

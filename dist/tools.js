@@ -1,33 +1,44 @@
 /**
- * tools.ts �?the model-facing tools this plugin registers.
+ * tools.ts — the model-facing tools this plugin registers.
  *
  * ## Tool exposure granularity (the decision the task asks for)
  *
  * Two shapes were possible: mirror every tool the endpoint advertises, or expose a small fixed
  * surface plus an escape hatch. The engine settles it:
  *
- *   - UE 5.8 ships with `bEnableToolSearch = true` (ModelContextProtocolSettings.h). In that mode
- *     `tools/list` advertises exactly three meta-tools �?`list_toolsets`, `describe_toolset`,
- *     `call_tool` �?and never registers a toolset tool natively
- *     (FToolsetRegistryToolAdapterManager::RegisterTools). Mirroring would therefore produce three
+ *   - UE 5.9 ships with `bEnableToolSearch = true` (ModelContextProtocolSettings.h). In that mode
+ *     `tools/list` advertises exactly four meta-tools — `list_toolsets`, `describe_toolsets`,
+ *     `describe_tools`, `call_tool` — and never registers a toolset tool natively
+ *     (FToolsetRegistryToolAdapterManager::RegisterTools). Mirroring would therefore produce four
  *     tools that every editor project already has, one of which is a generic dispatcher anyway.
  *   - With `bEnableToolSearch = false` the endpoint advertises *every* toolset tool, which on a
- *     full install is hundreds: registering them costs a large prompt on every turn.
+ *     stock 5.9 install is well over a thousand: registering them costs a large prompt on every
+ *     turn.
  *
- * So the primary surface is fixed and curated (status, discovery, dispatch). `mirrorTools` in the
- * plugin's config additionally mirrors *native* (non-meta) tools with a `ue_tool_` prefix, capped
- * by `mirrorLimit`, for projects that turn tool search off. The mirror is a convenience layer;
- * `ue_call` always remains the escape hatch, so a mirror failure can never remove access.
+ * So the primary surface is fixed and curated (status, discovery, describe, dispatch). `mirrorTools`
+ * in the plugin's config additionally mirrors *native* (non-meta) tools with a `ue_tool_` prefix,
+ * capped by `mirrorLimit`, for projects that turn tool search off. The mirror is a convenience
+ * layer; `ue_call` always remains the escape hatch, so a mirror failure can never remove access.
  *
- * Meta-tools are deliberately NOT mirrored under a second name: `ue_list_toolsets`,
- * `ue_describe_toolset`, and `ue_call` already cover them with better defaults.
+ * ## Context budget
+ *
+ * 5.9's toolset catalogue is 120 toolsets / ~45 KB of text and its toolsets can hold ~100 tools
+ * each (`BlueprintToolsets.BlueprintToolset` is 97 tools / 24.5 KB of schema). Nothing here returns
+ * an unbounded payload except a single explicitly requested schema:
+ *
+ *   - `ue_list_toolsets` pages (default 30) and truncates descriptions to 160 chars;
+ *   - `ue_describe_toolsets` pages tool names (default 20) and truncates to 300 chars;
+ *   - `ue_describe_tools` returns complete schemas, at most 10 tools per call, by design;
+ *   - `ue_call` caps raw editor text at `maxResultChars`.
  */
 
-                                                                                                                 
-                                                             
+                                                                                                                              
+import { inspectProjectByUproject, readEngineDefaults } from './ue-endpoint.js'
+                                                                         
+import { blockedToolReason, readInstanceMeta } from './mcp-client.js'
 
 /** Reported in `ue_status` so a stale module generation is distinguishable from a fresh one. */
-export const PLUGIN_VERSION = '0.1.5'
+export const PLUGIN_VERSION = '0.2.0'
 
 /** The execution context handed to a tool body. */
                                  
@@ -83,21 +94,35 @@ export function defineTool                          (definition   )    {
                     
  
 
-/** Names the engine uses for tool-search mode; never mirrored twice. */
-export const META_TOOL_NAMES = new Set(['list_toolsets', 'describe_toolset', 'call_tool'])
+/**
+ * The four names UE 5.9 registers when tool search is on
+ * (ModelContextProtocolToolSearch.h). `toolSearchMode` is "all four present", which is why the set
+ * has to be exact: 5.8's three names would leave `describe_tools`/`describe_toolsets` looking like
+ * native editor tools and inflate every count derived from them.
+ */
+export const META_TOOL_NAMES = new Set(['list_toolsets', 'describe_toolsets', 'describe_tools', 'call_tool'])
+
+/** Whole set of meta-tool names, for reporting how many were found. */
+const META_TOOL_COUNT = META_TOOL_NAMES.size
 
 /**
- * Default cap on raw editor text returned to the model. It applies to `ue_call` and to the raw
- * fallbacks only: toolset schemas are paginated (`offset`/`limit`) and readable per tool
- * (`tool_name`), so completeness never depends on this number.
+ * Default cap on raw editor text returned to the model. It applies to `ue_call`, `ue_status`
+ * instructions and the raw fallbacks only: toolset schemas are paged and readable per tool, so
+ * completeness never depends on this number.
  */
 export const DEFAULT_MAX_RESULT_CHARS = 8000
+
+/** Maximum number of namespace buckets reported before the list is truncated. */
+const MAX_NAMESPACES = 40
+/** Chars kept per toolset description in `ue_list_toolsets` and `ue_describe_toolsets`. */
+const TOOLSET_DESCRIPTION_LIMIT = 160
+const DESCRIBED_TOOL_DESCRIPTION_LIMIT = 300
 
 /** Bound one raw editor payload, marking the omission instead of hiding it. */
 function boundText(text        , limit        )                                                           {
   if (text.length <= limit) return { text, truncated: false, totalChars: text.length }
   return {
-    text: `${text.slice(0, limit)}\n�?[truncated by the DSH ue5 bridge: ${text.length} characters total, ${text.length - limit} omitted. Narrow the request: pass a category/pattern/maxEntries filter, or call a tool whose result is smaller.]`,
+    text: `${text.slice(0, limit)}\n— [truncated by the DSH ue5 bridge: ${text.length} characters total, ${text.length - limit} omitted. Narrow the request: fewer names, an offset/limit page, a filter, or a smaller editor-side maxEntries; or raise maxResultChars.]`,
     truncated: true,
     totalChars: text.length,
   }
@@ -127,22 +152,39 @@ function problemOf(error         )
                  
                
                  
+                 
   {
-  const candidate = error                                                                           
+  const candidate = error                                                                                             
   return {
     code: typeof candidate?.code === 'string' ? candidate.code : 'error',
     message: typeof candidate?.message === 'string' ? candidate.message : String(error),
     ...(typeof candidate?.hint === 'string' ? { hint: candidate.hint } : {}),
     ...(typeof candidate?.detail === 'string' ? { detail: candidate.detail } : {}),
+    ...(typeof candidate?.reason === 'string' ? { reason: candidate.reason } : {}),
   }
 }
 
-/** What the live editor actually serves �?observed from `list_toolsets`, never inferred. */
+/** Truncate a description for a listing, marking the cut instead of hiding it. */
+function clipDescription(
+  description                    ,
+  limit        ,
+)                                                           {
+  if (description === undefined) return {}
+  const collapsed = description.replace(/\s+/g, ' ').trim()
+  if (collapsed.length === 0) return {}
+  if (collapsed.length <= limit) return { description: collapsed }
+  return { description: `${collapsed.slice(0, limit - 1)}…`, descriptionTruncated: true }
+}
+
+/** What the live editor actually serves — observed from `list_toolsets`, never inferred. */
                                    
                       
                                                          
                                                                             
                            
+                                                                                            
+                                                    
+                              
  
 
 /** A toolset name as the engine writes it: an ASCII identifier with at least one dot. */
@@ -150,22 +192,29 @@ const TOOLSET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$/
 
 /**
  * Parse the text `list_toolsets` returns:
- *   `- Name: description` per toolset, with descriptions allowed to wrap onto indented lines.
+ *   `- Name: description` per toolset, with descriptions continuing on following lines.
  *
- * A description can itself contain lines that begin with `- ` at column 0 (several engine toolsets
- * document bullet lists that way), so a bullet line only starts a new entry when its leading token
- * is a dotted identifier. Anything else continues the previous description instead of inventing a
- * toolset named after a sentence fragment.
+ * Two 5.9 facts shape this parser:
+ *   - a description can wrap onto lines that start at **column 0** (not only indented), so any
+ *     non-empty line that is not a new entry continues the previous description. Requiring
+ *     indentation (as the 5.8 parser did) silently dropped ~300 lines of description text;
+ *   - a description can itself contain lines that begin with `- ` (the catalogue has 24 of them,
+ *     e.g. `- Pin: "NodeName.PinName", …`), so a bullet line only starts a new entry when its
+ *     leading token is a dotted identifier. Anything else continues the previous description
+ *     instead of inventing a toolset named after a sentence fragment.
  */
 export function parseToolsetCatalog(text        )                                                {
   const entries                                                = []
   let current                                                    
   const append = (fragment        )       => {
     if (current === undefined) return
-    current.description = `${current.description ?? ''} ${fragment}`.trim()
+    const trimmed = fragment.trim()
+    if (trimmed.length === 0) return
+    current.description = `${current.description ?? ''} ${trimmed}`.trim()
   }
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.replace(/\s+$/, '')
+    if (line.trim().length === 0) continue
     if (line.startsWith('- ')) {
       const body = line.slice(2)
       const separator = body.indexOf(': ')
@@ -178,60 +227,162 @@ export function parseToolsetCatalog(text        )                               
         continue
       }
       // A bullet inside a description, not a new toolset.
-      append(body.trim())
+      append(body)
       continue
     }
-    if (current !== undefined && /^\s+\S/.test(line)) append(line.trim())
+    append(line)
   }
   return entries.filter((entry) => entry.name.length > 0)
+}
+
+/** Count toolsets per leading namespace, largest first, capped at `MAX_NAMESPACES`. */
+export function namespaceCounts(
+  toolsets                         ,
+)                                                                             {
+  const counts = new Map                ()
+  for (const entry of toolsets) {
+    const dot = entry.name.indexOf('.')
+    const namespace = dot > 0 ? entry.name.slice(0, dot) : entry.name
+    counts.set(namespace, (counts.get(namespace) ?? 0) + 1)
+  }
+  const sorted = [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name))
+  return { namespaces: sorted.slice(0, MAX_NAMESPACES), truncated: sorted.length > MAX_NAMESPACES }
 }
 
 /** Summarise a toolset catalogue for `ue_status`. */
 export function summarizeToolsets(text        )                   {
   const toolsets = parseToolsetCatalog(text)
+  const { namespaces, truncated } = namespaceCounts(toolsets)
   return {
     toolsetCount: toolsets.length,
     toolsets,
     hasEditorToolset: toolsets.some((entry) => entry.name.startsWith('EditorToolset.')),
+    namespaces,
+    namespacesTruncated: truncated,
   }
 }
 
-/** One tool entry of a toolset JSON schema. */
+/** One tool entry as `describe_toolsets` returns it (schemas omitted unless requested). */
                              
               
                       
                                        
                                         
+                                         
  
 
-/** A toolset schema as `describe_toolset` returns it. */
+/** A toolset as `describe_toolsets` returns it. */
                                 
-               
+              
                   
                       
                      
  
 
-/** Parse `describe_toolset` output; undefined when the engine answered with something else. */
-export function parseToolsetSchema(text        )                            {
+/** The `errors` map both describe calls return: keyed by requested name. */
+                                                                     
+
+/** Result of parsing either describe response. */
+                                   
+                                                                                             
+                 
+           
+                        
+ 
+
+/** Read `{toolsets, errors}` out of a `describe_toolsets` tool result. */
+export function parseDescribeToolsetsResponse(text        )                                               {
+  let json         
   try {
-    const parsed = JSON.parse(text)                                                                                   
-    if (!Array.isArray(parsed?.tools)) return undefined
-    return {
-      name: parsed.name,
-      version: parsed.version,
-      description: parsed.description,
-      tools: parsed.tools.filter((tool) => typeof tool?.name === 'string'),
-    }
+    json = JSON.parse(text)           
   } catch {
-    return undefined
+    return { parsed: false, errors: [] }
   }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) return { parsed: false, errors: [] }
+  const record = json                                            
+  const toolsets                  = []
+  if (record.toolsets !== null && typeof record.toolsets === 'object' && !Array.isArray(record.toolsets)) {
+    for (const [key, value] of Object.entries(record.toolsets                           )) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+      const entry = value                                                                                 
+      const tools = Array.isArray(entry.tools) ? entry.tools.filter(isParsedTool) : []
+      toolsets.push({
+        name: typeof entry.name === 'string' ? entry.name : key,
+        ...(typeof entry.version === 'string' ? { version: entry.version } : {}),
+        ...(typeof entry.description === 'string' ? { description: entry.description } : {}),
+        tools,
+      })
+    }
+  }
+  return { parsed: true, value: { toolsets }, errors: readDescribeErrors(record.errors) }
 }
 
-/** The bare name of a toolset tool (`EditorToolset.LogsToolset.GetLogEntries` �?`GetLogEntries`). */
-export function bareToolName(qualified        )         {
-  const parts = qualified.split('.')
-  return parts[parts.length - 1] ?? qualified
+/** Read `{tools, errors}` out of a `describe_tools` tool result. */
+export function parseDescribeToolsResponse(text        )                                         {
+  let json         
+  try {
+    json = JSON.parse(text)           
+  } catch {
+    return { parsed: false, errors: [] }
+  }
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) return { parsed: false, errors: [] }
+  const record = json                                         
+  const tools               = []
+  if (record.tools !== null && typeof record.tools === 'object' && !Array.isArray(record.tools)) {
+    for (const [key, value] of Object.entries(record.tools                           )) {
+      if (!isParsedTool(value)) continue
+      if (typeof value.name !== 'string') tools.push({ ...value, name: key })
+      else tools.push(value)
+    }
+  } else if (Array.isArray(record.tools)) {
+    for (const value of record.tools) if (isParsedTool(value)) tools.push(value)
+  }
+  return { parsed: true, value: { tools }, errors: readDescribeErrors(record.errors) }
+}
+
+/** Whether a JSON value looks like one tool entry of a describe response. */
+function isParsedTool(value         )                      {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const record = value                           
+  return typeof record.name === 'string' || record.inputSchema !== undefined || record.description !== undefined
+}
+
+/** Turn an `errors` object into a list, keeping the engine's message verbatim. */
+function readDescribeErrors(value         )                 {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return []
+  return Object.entries(value                           )
+    .filter(([, message]) => typeof message === 'string')
+    .map(([name, message]) => ({ name, message: message           }))
+}
+
+/**
+ * Shrink one "not found" message from `describe_toolsets`.
+ *
+ * The engine appends the entire catalogue to that message ("… not found. Available toolsets:
+ * a, b, c …"), which is ~4.8 KB here — feeding it to the model is the exact context flooding this
+ * plugin exists to avoid, and it duplicates `ue_list_toolsets`. The prefix (the part that names the
+ * problem) is kept verbatim, the catalogue is replaced by its size, and the result is capped.
+ */
+export function summarizeToolsetError(message        )                                                      {
+  const marker = ' Available toolsets:'
+  const index = message.indexOf(marker)
+  let summarized = message
+  let availableToolsetCount                    
+  if (index >= 0) {
+    const listed = message.slice(index + marker.length)
+    availableToolsetCount = listed.split(',').map((entry) => entry.trim()).filter((entry) => entry.length > 0).length
+    summarized = `${message.slice(0, index)} ${availableToolsetCount} toolsets are registered; use ue_list_toolsets (filter/offset/limit) to page through them instead of copying them here.`
+  }
+  if (summarized.length > 300) summarized = `${summarized.slice(0, 299)}…`
+  return { message: summarized, ...(availableToolsetCount === undefined ? {} : { availableToolsetCount }) }
+}
+
+/** Normalise a `.uproject` path for comparison: separators unified, case-insensitive. */
+function normalizeProjectPath(path                    )                     {
+  if (path === undefined || path.length === 0) return undefined
+  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 }
 
 /**
@@ -249,23 +400,70 @@ function projectPayload(project               )                          {
   }
 }
 
-/** The `mcpConfig` slice of `ue_status`. */
-function configPayload(project               )                          {
+/**
+ * The `mcpConfig` slice of `ue_status`: the MCP settings that apply to this editor, from the
+ * highest-precedence layer that actually carries them, plus the engine's own default for anything
+ * the ini layers leave unset. `autoStart` is the effective value and may be absent — the plugin
+ * never guesses that the server is off.
+ */
+export function userIniFor(report                 , engineVersion         )                          {
+  const major = engineVersion === undefined ? undefined : engineVersion.split('.').slice(0, 2).join('.')
+  if (major !== undefined) {
+    const match = report.userInis.find((entry) => entry.engineVersion === major)
+    if (match !== undefined) return match
+  }
+  return report.userInis[0]
+}
+
+function configPayload(
+  project                           ,
+  report                 ,
+  engineDefaults                         ,
+  engineVersion         ,
+)                                      {
+  const projectConfig = project?.config.file === undefined ? undefined : project.config
+  const layers = [projectConfig, userIniFor(report, engineVersion)].filter((layer)                       => layer !== undefined)
+  const base = layers[0]
+  if (base === undefined && engineDefaults === undefined) return undefined
+  const effectiveAutoStart = layers.find((layer) => layer.autoStart !== undefined)?.autoStart
+    ?? engineDefaults?.autoStart
+  const autoStartSource = layers.find((layer) => layer.autoStart !== undefined)?.source
+    ?? (engineDefaults === undefined || engineDefaults.autoStart === undefined ? undefined : engineDefaults.source)
   return {
-    ...(project.config.file === undefined ? {} : { file: project.config.file }),
-    ...(project.config.autoStart === undefined ? {} : { autoStart: project.config.autoStart }),
-    ...(project.config.port === undefined ? {} : { port: project.config.port }),
-    ...(project.config.urlPath === undefined ? {} : { urlPath: project.config.urlPath }),
+    ...(base?.file === undefined ? {} : { file: base.file }),
+    ...(base?.section === undefined ? {} : { section: base.section }),
+    ...(base?.source === undefined ? {} : { source: base.source }),
+    ...(effectiveAutoStart === undefined ? {} : { autoStart: effectiveAutoStart }),
+    ...(autoStartSource === undefined ? {} : { autoStartSource }),
+    ...(base?.port === undefined ? {} : { port: base.port }),
+    ...(base?.urlPath === undefined ? {} : { urlPath: base.urlPath }),
+    ...(base?.enableToolSearch === undefined ? {} : { enableToolSearch: base.enableToolSearch }),
+    ...(base?.maximumProtocolVersion === undefined ? {} : { maximumProtocolVersion: base.maximumProtocolVersion }),
+    ...(base?.dumpMediaToDisk === undefined ? {} : { dumpMediaToDisk: base.dumpMediaToDisk }),
+    ...(engineDefaults?.file === undefined
+      ? {}
+      : {
+          engineDefaults: {
+            file: engineDefaults.file,
+            ...(engineDefaults.autoStart === undefined ? {} : { autoStart: engineDefaults.autoStart }),
+          },
+        }),
   }
 }
 
 /** The `editorLog` slice of `ue_status`. */
 function logPayload(project               )                          {
+  const { log } = project
   return {
-    ...(project.log.file === undefined ? {} : { file: project.log.file }),
-    ...(project.log.port === undefined ? {} : { port: project.log.port }),
-    ...(project.log.mcpPortLine === undefined ? {} : { mcpPortLine: project.log.mcpPortLine }),
-    ...(project.log.pluginMounted === undefined ? {} : { pluginMounted: project.log.pluginMounted }),
+    ...(log.file === undefined ? {} : { file: log.file }),
+    ...(log.port === undefined ? {} : { port: log.port }),
+    ...(log.urlPath === undefined ? {} : { urlPath: log.urlPath }),
+    ...(log.mcpPortLine === undefined ? {} : { mcpPortLine: log.mcpPortLine }),
+    ...(log.pluginMounted === undefined ? {} : { pluginMounted: log.pluginMounted }),
+    ...(log.toolSearchMode === undefined ? {} : { toolSearchMode: log.toolSearchMode }),
+    ...(log.metaToolCount === undefined ? {} : { metaToolCount: log.metaToolCount }),
+    ...(log.toolsetCount === undefined ? {} : { toolsetCount: log.toolsetCount }),
+    ...(log.adapterCount === undefined ? {} : { adapterCount: log.adapterCount }),
   }
 }
 
@@ -273,13 +471,19 @@ function logPayload(project               )                          {
  * Actionable repair steps derived from the facts discovery collected.
  *
  * Deliberately silent about a plugin the .uproject does not mention: that is not evidence of a
- * missing plugin (see ProjectReport.notDeclared). The one plugin claim worth making is the
- * live one �?an endpoint that answers but serves no EditorToolset toolset.
+ * missing plugin (see ProjectReport.notDeclared), and in 5.9 it is the normal state — both
+ * `ModelContextProtocol` and `AllToolsets` are enabled by default. The only plugin claim worth
+ * making is the live one: an endpoint that answers but serves no EditorToolset toolset.
  */
-function suggestionsFor(report                 , connected         , live                   )           {
+function suggestionsFor(
+  report                 ,
+  connected         ,
+  live                   ,
+  effectiveAutoStart          ,
+)           {
   const suggestions           = []
   if (!connected) {
-    suggestions.push('Start the UE 5.8 editor with the project that has the MCP plugins enabled.')
+    suggestions.push('Start the UE 5.9 editor with the project you want to drive; 5.9 enables ModelContextProtocol and AllToolsets by default, so no .uproject change is needed.')
   }
   for (const project of report.projects) {
     const label = project.uprojectPath ?? project.projectDir ?? 'project'
@@ -288,22 +492,26 @@ function suggestionsFor(report                 , connected         , live       
         `${label}: ${project.explicitlyDisabled.join(', ')} is written with "Enabled": false in the .uproject. Set it to true and restart the editor.`,
       )
     }
-    if (project.config.autoStart !== true) {
+    if (project.config.autoStart === false) {
       suggestions.push(
-        `${label}: the MCP server does not start by itself. Launch the editor with -ModelContextProtocolStartServer, or set bAutoStartServer=True under [/Script/ModelContextProtocolEngine.ModelContextProtocolSettings] in Saved/Config/WindowsEditor/EditorPerProjectUserSettings.ini.`,
+        `${label}: bAutoStartServer=False is set under [/Script/ModelContextProtocol.ModelContextProtocolSettings], so the MCP server does not start by itself. Remove it or launch the editor with -ModelContextProtocolStartServer.`,
       )
     }
-    if (project.log.pluginMounted === false) {
-      suggestions.push(`${label}: the newest editor log does not show the ModelContextProtocol module mounting �?check that the plugin is enabled and the editor finished starting.`)
-    }
+    // A log that never mentions the module is not evidence of a problem: it can be from a session
+    // that predates the plugin, or have rotated. `editorLog.pluginMounted` reports the fact; only a
+    // live observation (below) or an explicit ini/.uproject value produces a suggestion.
+  }
+  if (effectiveAutoStart === false) {
+    suggestions.push('The MCP server is explicitly disabled (bAutoStartServer=False) in the ini layers that apply, so it will not start without -ModelContextProtocolStartServer.')
   }
   if (connected && live !== undefined && live.toolsetCount === 0) {
     suggestions.push(
-      'The endpoint answers but reports no toolsets at all: the toolset registry is empty. Check that ToolsetRegistry and EditorToolset loaded in this editor session (Editor log, category LogToolsetRegistry).',
+      'The endpoint answers but reports no toolsets at all: the toolset registry is empty. Check that ToolsetRegistry loaded in this editor session (editor log, category LogToolsetRegistry).',
     )
   } else if (connected && live !== undefined && live.hasEditorToolset === false) {
+    const observed = live.namespaces.slice(0, 8).map((entry) => `${entry.name} (${entry.count})`).join(', ')
     suggestions.push(
-      `The endpoint answers but serves no EditorToolset toolset (${live.toolsetCount} toolset(s): ${live.toolsets.slice(0, 6).map((entry) => entry.name).join(', ')}). Enable EditorToolset for this project and restart the editor; without it tools/list only offers the tool-search meta-tools.`,
+      `The endpoint answers but serves no EditorToolset toolset (${live.toolsetCount} toolset(s); namespaces seen: ${observed}). Enable EditorToolset for this project and restart the editor.`,
     )
   }
   if (report.candidates.length > 0 && !connected) {
@@ -313,12 +521,24 @@ function suggestionsFor(report                 , connected         , live       
 }
 
 /**
- * The project that produced a connected endpoint, or undefined when nothing in the discovered
- * projects explains it. Only a project whose own log or ini named this port can own it: an endpoint
- * found through the engine default port may belong to any project, and attributing a different
- * project's `.uproject` to it would misreport plugin state.
+ * The project that produced a connected endpoint, or undefined when nothing explains it.
+ *
+ * 5.9 makes this exact instead of heuristic: `initialize._meta` carries the editor's own
+ * `projectFile`, so the owner is whichever discovered project has that `.uproject`. The port match
+ * remains as a fallback for an engine build without the `_meta` block. Attributing a *different*
+ * project's `.uproject` to the connection would misreport plugin state, which is what the port
+ * fallback alone used to do.
  */
-export function projectForEndpoint(report                 , endpoint            )                            {
+export function projectForEndpoint(
+  report                 ,
+  endpoint            ,
+  instance                 ,
+)                            {
+  const reported = normalizeProjectPath(instance?.projectFile)
+  if (reported !== undefined) {
+    const match = report.projects.find((project) => normalizeProjectPath(project.uprojectPath) === reported)
+    if (match !== undefined) return match
+  }
   return report.projects.find((project) => project.log.port === endpoint.port || project.config.port === endpoint.port)
 }
 
@@ -329,16 +549,30 @@ function statusPayload(input
                          
                           
                          
+                         
+                                            
+                              
+                        
                                         
  )                          {
-  const { connected, editor, report, attempts, live, problem } = input
-  // Not connected: the inspected project is the context for the repair suggestion.
-  // Connected: only the project that actually owns the endpoint may describe it.
-  const primaryProject = editor === undefined ? report.projects[0] : projectForEndpoint(report, editor.endpoint)
+  const { connected, editor, report, attempts, project, live, liveProblem, engineDefaults, maxResultChars, problem } = input
+  const session = editor === undefined ? undefined : sessionOf(editor)
+  const instance = session === undefined ? {} : readInstanceMeta(session.serverMeta)
   const toolNames = editor === undefined ? undefined : (editor                                           ).tools?.map((tool) => tool.name)
-  const attributionNote = connected && editor !== undefined && primaryProject === undefined
-    ? `No discovered project produced ${editor.endpoint.url} (source: ${editor.endpoint.source}), so no project-level configuration is attributed to this connection. Set projectPaths (or endpoint) to target one project.`
+  const attributionNote = connected && editor !== undefined && project === undefined
+    ? `No discovered project produced ${editor.endpoint.url} (source: ${editor.endpoint.source})${instance.projectFile === undefined ? '' : `, and ${instance.projectFile} could not be read`}, so no project-level configuration is attributed to this connection. Set projectPaths (or endpoint) to target one project.`
     : undefined
+  const notes = [...report.notes]
+  if (attributionNote !== undefined) notes.push(attributionNote)
+  if (liveProblem !== undefined) {
+    notes.push(`Live toolset inventory unavailable (${liveProblem.code}): ${liveProblem.message}`)
+  }
+  const instructions = session?.instructions
+  const boundedInstructions = instructions === undefined ? undefined : boundText(instructions, maxResultChars)
+  const config = configPayload(project, report, engineDefaults, instance.engineVersion)
+  const autoStart = config === undefined ? undefined : (config.autoStart                       )
+  const serverName = session?.serverInfo.name
+  const serverVersion = session?.serverInfo.version
   return {
     connected,
     pluginVersion: PLUGIN_VERSION,
@@ -349,10 +583,24 @@ function statusPayload(input
           port: editor.endpoint.port,
           path: editor.endpoint.path,
           source: editor.endpoint.source,
-          protocolVersion: editor.session.protocolVersion,
-          ...(editor.session.serverInfo.name === undefined ? {} : { serverName: editor.session.serverInfo.name }),
-          ...(editor.session.serverInfo.version === undefined ? {} : { serverVersion: editor.session.serverInfo.version }),
-          sessionId: editor.session.sessionId,
+          protocolVersion: session?.protocolVersion ?? editor.session.protocolVersion,
+          ...(serverName === undefined ? {} : { serverName }),
+          ...(serverVersion === undefined ? {} : { serverVersion }),
+          ...(session === undefined ? {} : { sessionId: session.sessionId }),
+          ...(instance.engineVersion === undefined ? {} : { engineVersion: instance.engineVersion }),
+          ...(instance.engineBranch === undefined ? {} : { engineBranch: instance.engineBranch }),
+          ...(instance.engineChangelist === undefined ? {} : { engineChangelist: instance.engineChangelist }),
+          ...(instance.instanceId === undefined ? {} : { instanceId: instance.instanceId }),
+          ...(instance.processId === undefined ? {} : { processId: instance.processId }),
+          ...(instance.projectName === undefined ? {} : { projectName: instance.projectName }),
+          ...(instance.projectFile === undefined ? {} : { projectFile: instance.projectFile }),
+          ...(instance.projectDirectory === undefined ? {} : { projectDirectory: instance.projectDirectory }),
+        }),
+    ...(boundedInstructions === undefined
+      ? {}
+      : {
+          instructions: boundedInstructions.text,
+          ...(boundedInstructions.truncated ? { instructionsTruncated: true } : {}),
         }),
     ...(toolNames === undefined ? {} : { toolCount: toolNames.length, tools: toolNames }),
     ...(live === undefined
@@ -361,15 +609,17 @@ function statusPayload(input
           live: {
             toolsetCount: live.toolsetCount,
             hasEditorToolset: live.hasEditorToolset,
+            namespaces: live.namespaces,
+            ...(live.namespacesTruncated ? { namespacesTruncated: true } : {}),
             toolsetsSample: live.toolsets.slice(0, 12).map((entry) => entry.name),
           },
         }),
-    ...(primaryProject === undefined
-      ? {}
-      : { project: projectPayload(primaryProject), mcpConfig: configPayload(primaryProject), editorLog: logPayload(primaryProject) }),
+    ...(project === undefined ? {} : { project: projectPayload(project) }),
+    ...(config === undefined ? {} : { mcpConfig: config }),
+    ...(project === undefined ? {} : { editorLog: logPayload(project) }),
     attempts: attempts.map((attempt) => ({ ...attempt })),
-    notes: attributionNote === undefined ? report.notes : [...report.notes, attributionNote],
-    suggestions: suggestionsFor(report, connected, live),
+    notes,
+    suggestions: suggestionsFor(report, connected, live, autoStart),
     ...(problem === undefined ? {} : { problem }),
   }
 }
@@ -383,14 +633,85 @@ function readArguments(value         )                                      {
   return value                           
 }
 
+/** Read a string array argument, trimming entries and rejecting anything else. */
+function readNameList(value         , field        , min        , max        )           {
+  if (!Array.isArray(value)) throw new Error(`${field} must be an array of ${min}-${max} tool names`)
+  const names = value.map((entry) => (typeof entry === 'string' ? entry.trim() : '')).filter((entry) => entry.length > 0)
+  if (names.length < min) throw new Error(`${field} must contain at least ${min} name(s); nothing was sent to the editor`)
+  if (names.length > max) throw new Error(`${field} accepts at most ${max} names per call (got ${names.length}); split the request`)
+  return names
+}
+
+/** Read an integer argument clamped to a range, falling back to `fallback`. */
+function readInteger(value         , fallback        , min        , max        )         {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(Math.max(Math.trunc(value), min), max)
+}
+
+/** Read the `accessMode` annotation of a tool entry (`read` / `write`), if present. */
+function accessModeOf(annotations                                       )                     {
+  const value = annotations?.accessMode
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * The session in force right now.
+ *
+ * `ConnectedEditor.session` is a snapshot taken at connect time; when the client re-handshakes on
+ * its own (the engine forgot the session after a restart, see `session_expired`), it installs a new
+ * `McpSession` internally. Reporting the snapshot would then show a session id the engine has
+ * already dropped — a misleading "fact" — so the client's live session wins.
+ */
+function sessionOf(editor                 )                             {
+  return editor.client.currentSession ?? editor.session
+}
+
+/**
+ * Describe the non-text content blocks of a tool result without inlining their payload.
+ * A media block can carry hundreds of KB of base64; the model only needs to know what came back.
+ */
+function summarizeContentBlocks(blocks             )                                                             {
+  const summarized                                                             = []
+  for (const block of blocks) {
+    if (block === null || typeof block !== 'object' || Array.isArray(block)) continue
+    const record = block                             
+    const type = typeof record.type === 'string' ? record.type : 'unknown'
+    const mimeType = typeof record.mimeType === 'string' ? record.mimeType : undefined
+    const bytes = typeof record.data === 'string' ? decodedBase64Bytes(record.data) : undefined
+    summarized.push({ type, ...(mimeType === undefined ? {} : { mimeType }), ...(bytes === undefined ? {} : { bytes }) })
+  }
+  return summarized
+}
+
+/** Decoded byte length of a base64 string, without decoding it. */
+function decodedBase64Bytes(base64        )         {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding)
+}
+
 /** Build every tool definition against one bridge instance. */
-export function createToolDefinitions(bridge          , options                            )                   {
-  // Only `ue_call` and the raw fallbacks use this cap; schema reads are paginated instead.
+export function createToolDefinitions(
+  bridge          ,
+  options                                                            ,
+)                   {
+  // Only `ue_call`, `ue_status` instructions and the raw fallbacks use this cap.
   const bound = (text        ) => boundText(text, options.maxResultChars)
+
+  /** Read `editable` facts about the project behind the current connection. */
+  async function projectOf(editor                 )                                     {
+    const instance = readInstanceMeta(sessionOf(editor).serverMeta)
+    const discovered = projectForEndpoint(editor.report, editor.endpoint, instance)
+    if (discovered !== undefined) return discovered
+    // Discovery scans a bounded set of roots, so a project living elsewhere is not necessarily
+    // undiscovered: the editor itself just told us where it is.
+    if (instance.projectFile === undefined) return undefined
+    return inspectProjectByUproject(instance.projectFile).catch(() => undefined)
+  }
+
   const status = defineTool({
     name: 'ue_status',
     description:
-      'Report whether a Unreal Engine 5.8 editor MCP endpoint is reachable, which endpoint it is, and what a broken setup is missing. Use it first in a UE session, and again after starting or restarting the editor.',
+      'Report whether a Unreal Engine 5.9 editor MCP endpoint is reachable, which endpoint it is, which engine instance and project it belongs to, and what a broken setup is missing. Use it first in a UE session, and again after starting or restarting the editor.',
     parameters: objectSchema(
       {
         refresh: {
@@ -403,6 +724,7 @@ export function createToolDefinitions(bridge          , options                 
       schema: objectSchema(
         {
           connected: { type: 'boolean' },
+          pluginVersion: { type: 'string' },
           endpoint: { type: 'string' },
           port: { type: 'integer' },
           path: { type: 'string' },
@@ -411,6 +733,16 @@ export function createToolDefinitions(bridge          , options                 
           serverName: { type: 'string' },
           serverVersion: { type: 'string' },
           sessionId: { type: 'string' },
+          engineVersion: { type: 'string' },
+          engineBranch: { type: 'string' },
+          engineChangelist: { type: 'integer' },
+          instanceId: { type: 'string' },
+          processId: { type: 'integer' },
+          projectName: { type: 'string' },
+          projectFile: { type: 'string' },
+          projectDirectory: { type: 'string' },
+          instructions: { type: 'string' },
+          instructionsTruncated: { type: 'boolean' },
           toolCount: { type: 'integer' },
           tools: { type: 'array', items: { type: 'string' } },
           project: { type: 'object', additionalProperties: true },
@@ -420,16 +752,26 @@ export function createToolDefinitions(bridge          , options                 
           attempts: { type: 'array', items: { type: 'object', additionalProperties: true } },
           suggestions: { type: 'array', items: { type: 'string' } },
           notes: { type: 'array', items: { type: 'string' } },
-          pluginVersion: { type: 'string' },
           problem: { type: 'object', additionalProperties: true },
         },
         ['connected', 'suggestions', 'attempts'],
       ),
       render: (_args, value) => {
-        const payload = value                                                                                          
-        const head = payload.connected === true
-          ? `UE editor connected at ${payload.endpoint} (${payload.toolCount ?? 0} tools advertised)`
-          : 'UE editor not reachable'
+        const payload = value     
+                             
+                           
+                                
+                            
+                                          
+                              
+                                        
+         
+        if (payload.connected !== true) {
+          return textOfValue(`UE editor not reachable${payload.problem?.message === undefined ? '' : `: ${payload.problem.message}`}`, value)
+        }
+        const head = `UE ${payload.serverVersion ?? 'editor'} connected at ${payload.endpoint}`
+          + `${payload.projectName === undefined ? '' : ` (project ${payload.projectName})`}`
+          + `: ${payload.toolCount ?? 0} tool(s) advertised, ${payload.live?.toolsetCount ?? 0} toolset(s) served`
         return textOfValue(head, value)
       },
       presentationMeta: (_args, value) => ({ connected: (value                           ).connected === true }),
@@ -437,35 +779,49 @@ export function createToolDefinitions(bridge          , options                 
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const signal = exec.signal ?? new AbortController().signal
-      const refresh = args.refresh === true
-      if (refresh) bridge.invalidate()
+      if (args.refresh === true) bridge.invalidate()
       try {
         const { editor, value: tools } = await bridge.call(signal, exec.agent, (live) => live.client.listTools())
         bridge.afterToolsListed(tools)
         const enriched = { ...editor, tools }                                          
+        const instance = readInstanceMeta(sessionOf(enriched).serverMeta)
         // Ask the editor what it actually serves. This is the fact that replaces guessing plugin
-        // state from the .uproject: an endpoint can answer perfectly while exposing no editor
-        // tools at all. A failure here must not fail ue_status, so it is advisory only.
+        // state from the .uproject: an endpoint can answer perfectly while exposing no editor tools
+        // at all. A failure here must not fail ue_status, so it is advisory only.
         let live                              
+        let liveProblem                                          
         try {
           const listed = await bridge.call(signal, exec.agent, (session) => session.client.callTool('list_toolsets', {}))
-          if (!listed.value.isError) live = summarizeToolsets(listed.value.text)
-        } catch {
-          live = undefined
+          if (listed.value.isError) liveProblem = { code: 'ue_tool_error', message: bound(listed.value.text).text }
+          else live = summarizeToolsets(listed.value.text)
+        } catch (error) {
+          liveProblem = problemOf(error)
         }
+        // The engine's own default decides whether an unset bAutoStartServer means "off"; read it
+        // only when the connected editor reported where its engine lives.
+        const engineDefaults = instance.engineDirectory === undefined
+          ? undefined
+          : await readEngineDefaults(instance.engineDirectory).catch(() => undefined)
+        const project = await projectOf(enriched)
         return statusPayload({
           connected: true,
           editor: enriched,
           report: editor.report,
           attempts: editor.attempts,
+          ...(project === undefined ? {} : { project }),
           ...(live === undefined ? {} : { live }),
+          ...(liveProblem === undefined ? {} : { liveProblem }),
+          ...(engineDefaults === undefined ? {} : { engineDefaults }),
+          maxResultChars: options.maxResultChars,
         })
       } catch (error) {
-        const report = await bridge.discover(signal, exec.agent).catch(() => ({ candidates: [], projects: [], notes: [] }))
+        const report = await bridge.discover(signal, exec.agent).catch(() => ({ candidates: [], projects: [], userInis: [], notes: [] }))
         return statusPayload({
           connected: false,
           report,
           attempts: ((error                                 ).attempts) ?? [],
+          ...(report.projects[0] === undefined ? {} : { project: report.projects[0] }),
+          maxResultChars: options.maxResultChars,
           problem: problemOf(error),
         })
       }
@@ -476,14 +832,21 @@ export function createToolDefinitions(bridge          , options                 
   const listTools = defineTool({
     name: 'ue_list_tools',
     description:
-      'List the tools the running UE 5.8 editor currently advertises. With tool search enabled (the engine default) this is the three meta-tools, and `ue_list_toolsets` is the useful next step; with tool search disabled it lists every toolset tool.',
-    parameters: objectSchema({}),
+      'List the tools the running UE 5.9 editor currently advertises through tools/list. With tool search enabled (the engine default) this is exactly the four meta-tools, and `ue_list_toolsets` is the useful next step; with tool search disabled it lists every toolset tool, so schemas are omitted unless `include_schemas` is set.',
+    parameters: objectSchema({
+      include_schemas: {
+        type: 'boolean',
+        description: 'Also return each tool\'s inputSchema. Default false: with tool search disabled the editor advertises hundreds of tools and their schemas do not fit in a turn.',
+      },
+    }),
     output: {
       schema: objectSchema(
         {
           ok: { type: 'boolean' },
           toolCount: { type: 'integer' },
           toolSearchMode: { type: 'boolean' },
+          metaToolCount: { type: 'integer' },
+          nativeToolCount: { type: 'integer' },
           tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
           mirrored: { type: 'array', items: { type: 'string' } },
           note: { type: 'string' },
@@ -492,31 +855,41 @@ export function createToolDefinitions(bridge          , options                 
         ['ok'],
       ),
       render: (_args, value) => {
-        const payload = value                                        
-        return textOfValue(payload.ok === true ? `editor advertises ${payload.toolCount ?? 0} tool(s)` : 'editor not reachable', value)
+        const payload = value                                                                                                                            
+        if (payload.ok !== true) return textOfValue(`tools/list failed: ${payload.problem?.message ?? 'unknown error'}`, value)
+        const head = payload.toolSearchMode === true
+          ? `editor advertises ${payload.toolCount ?? 0} tool(s): tool search is on, so only the meta-tools are listed`
+          : `editor advertises ${payload.toolCount ?? 0} tool(s), ${payload.nativeToolCount ?? 0} of them native editor tools`
+        return textOfValue(head, value)
       },
     },
     isConcurrencySafe: () => true,
-    async execute(_args, exec) {
+    async execute(args, exec) {
       const signal = exec.signal ?? new AbortController().signal
+      const includeSchemas = args.include_schemas === true
       try {
         const { value: tools } = await bridge.call(signal, exec.agent, (live) => live.client.listTools())
         bridge.afterToolsListed(tools)
         const nativeTools = tools.filter((tool) => !META_TOOL_NAMES.has(tool.name))
+        const metaToolCount = tools.filter((tool) => META_TOOL_NAMES.has(tool.name)).length
+        const toolSearchMode = metaToolCount === META_TOOL_COUNT && nativeTools.length === 0
         return {
           ok: true,
           toolCount: tools.length,
-          toolSearchMode: nativeTools.length === 0,
+          toolSearchMode,
+          metaToolCount,
+          nativeToolCount: nativeTools.length,
           tools: tools.map((tool) => ({
             name: tool.name,
             ...(tool.description === undefined ? {} : { description: tool.description }),
+            ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
             hasInputSchema: tool.inputSchema !== undefined,
-            ...(tool.inputSchema === undefined ? {} : { inputSchema: tool.inputSchema }),
+            ...(includeSchemas && tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
           })),
-          mirrored: nativeTools.map((tool) => tool.name),
-          note: nativeTools.length === 0
-            ? 'Only the tool-search meta-tools are advertised. Use ue_list_toolsets / ue_describe_toolset / ue_call, or set bEnableToolSearch=False in the engine project settings to advertise every toolset tool.'
-            : `${nativeTools.length} native tool(s) advertised; they are also available through ue_call.`,
+          mirrored: options.mirroredNames === undefined ? [] : options.mirroredNames(),
+          note: toolSearchMode
+            ? `Tool search is on (the 5.9 default): tools/list advertises only ${metaToolCount} meta-tools. Use ue_list_toolsets → ue_describe_toolsets → ue_describe_tools → ue_call to reach editor tools.`
+            : `${nativeTools.length} native editor tool(s) are advertised (tool search is off). They are all reachable through ue_call${includeSchemas ? '' : '; pass include_schemas: true to see their input schemas'}.`,
         }
       } catch (error) {
         return { ok: false, problem: problemOf(error) }
@@ -527,88 +900,42 @@ export function createToolDefinitions(bridge          , options                 
   const listToolsets = defineTool({
     name: 'ue_list_toolsets',
     description:
-      'List the editor toolsets UE 5.8 offers (EditorToolset, LogsToolset, and any other enabled toolset plugin). Start here to find the toolset and tool names that `ue_call` needs.',
-    parameters: objectSchema({}),
+      'List the editor toolsets the running UE 5.9 editor offers (a stock 5.9 install has ~120, across 60+ namespaces). Filter and page through them, then use `ue_describe_toolsets` to read one toolset\'s tools. Start here to find the toolset and tool names that `ue_call` needs.',
+    parameters: objectSchema({
+      filter: {
+        type: 'string',
+        description: 'Case-insensitive substring matched against toolset names and descriptions, for example "log" or "Blueprint".',
+      },
+      offset: {
+        type: 'integer',
+        description: 'Zero-based index of the first toolset to return. Defaults to 0; use `nextOffset` from the previous page.',
+      },
+      limit: {
+        type: 'integer',
+        description: 'Page size, 1-120. Defaults to 30.',
+      },
+      include_descriptions: {
+        type: 'boolean',
+        description: 'Include a description per toolset, truncated to 160 characters. Default true; set false for a compact name list.',
+      },
+      refresh: {
+        type: 'boolean',
+        description: 'Re-discover the endpoint first. Only needed after the editor restarted on a different port.',
+      },
+    }),
     output: {
       schema: objectSchema(
         {
           ok: { type: 'boolean' },
-          text: { type: 'string' },
-          truncated: { type: 'boolean' },
           toolsetCount: { type: 'integer' },
-          toolsets: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          problem: { type: 'object', additionalProperties: true },
-        },
-        ['ok'],
-      ),
-      render: (_args, value) => {
-        const payload = value                                                                                                                         
-        if (payload.ok !== true) return textOfValue('toolset listing failed', value)
-        const lines = (payload.toolsets ?? []).map((entry) => `- ${entry.name ?? ''}${entry.description === undefined ? '' : `: ${entry.description}`}`)
-        return [{ type: 'text', text: `UE toolsets (${payload.toolsetCount ?? 0}):\n${lines.join('\n')}` }]
-      },
-    },
-    isConcurrencySafe: () => true,
-    async execute(_args, exec) {
-      const signal = exec.signal ?? new AbortController().signal
-      try {
-        const { value: result } = await bridge.call(signal, exec.agent, (live) => live.client.callTool('list_toolsets', {}))
-        if (result.isError) return { ok: false, text: result.text, problem: { code: 'ue_tool_error', message: result.text } }
-        // Structured on purpose: the model gets every toolset name even when the raw text is
-        // longer than the bridge's cap, and the text stays available for the engine's own wording.
-        const toolsets = parseToolsetCatalog(result.text)
-        const bounded = bound(result.text)
-        return {
-          ok: true,
-          toolsetCount: toolsets.length,
-          toolsets,
-          text: bounded.text,
-          truncated: bounded.truncated,
-        }
-      } catch (error) {
-        return { ok: false, problem: problemOf(error) }
-      }
-    },
-  })
-
-  const describeToolset = defineTool({
-    name: 'ue_describe_toolset',
-    description:
-      'List the tools of one UE toolset. By default it returns every tool name and description in one bounded page; add `tool_name` to get that tool\'s complete input and output schema. Large toolsets stay fully reachable through `offset`/`limit` and `tool_name` instead of being cut off.',
-    parameters: objectSchema(
-      {
-        toolset_name: {
-          type: 'string',
-          description: 'Exact toolset name, for example EditorToolset.LogsToolset, as reported by ue_list_toolsets.',
-        },
-        tool_name: {
-          type: 'string',
-          description: 'Return only this tool\'s complete input and output schema. Accepts the bare name (GetLogEntries) or the qualified name (EditorToolset.LogsToolset.GetLogEntries).',
-        },
-        offset: {
-          type: 'integer',
-          description: 'Zero-based index of the first tool to list. Defaults to 0; use `nextOffset` from the previous page.',
-        },
-        limit: {
-          type: 'integer',
-          description: 'Page size, 1-100. Defaults to 20.',
-        },
-      },
-      ['toolset_name'],
-    ),
-    output: {
-      schema: objectSchema(
-        {
-          ok: { type: 'boolean' },
-          toolset: { type: 'string' },
-          version: { type: 'string' },
-          description: { type: 'string' },
-          toolCount: { type: 'integer' },
-          tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          tool: { type: 'object', additionalProperties: true },
+          matchedCount: { type: 'integer' },
+          returned: { type: 'integer' },
           offset: { type: 'integer' },
           limit: { type: 'integer' },
           nextOffset: { type: 'integer' },
+          namespaces: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          namespacesTruncated: { type: 'boolean' },
+          toolsets: { type: 'array', items: { type: 'object', additionalProperties: true } },
           text: { type: 'string' },
           truncated: { type: 'boolean' },
           note: { type: 'string' },
@@ -619,108 +946,320 @@ export function createToolDefinitions(bridge          , options                 
       render: (_args, value) => {
         const payload = value     
                       
-                          
-                            
-                                  
-                                                                
+                               
+                               
+                           
+                             
+                                                               
+                                                                   
+                       
+                                        
+         
+        if (payload.ok !== true) return textOfValue(`toolset listing failed: ${payload.problem?.message ?? 'unknown error'}`, value)
+        const namespaceLine = (payload.namespaces ?? []).slice(0, 10).map((entry) => `${entry.name}(${entry.count})`).join(' ')
+        const head = `UE 5.9 toolsets: ${payload.toolsetCount ?? 0} total, ${payload.matchedCount ?? 0} matched, showing ${payload.returned ?? 0}`
+        const lines = (payload.toolsets ?? []).map((entry) => `- ${entry.name ?? ''}${entry.description === undefined ? '' : `: ${entry.description}`}`)
+        const tail = [namespaceLine.length === 0 ? '' : `namespaces: ${namespaceLine}`, payload.note ?? ''].filter((line) => line.length > 0).join('\n')
+        return [{ type: 'text', text: `${head}\n${lines.join('\n')}\n${tail}` }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const signal = exec.signal ?? new AbortController().signal
+      if (args.refresh === true) bridge.invalidate()
+      const filter = typeof args.filter === 'string' && args.filter.trim().length > 0 ? args.filter.trim().toLowerCase() : undefined
+      const includeDescriptions = args.include_descriptions !== false
+      try {
+        const { value: result } = await bridge.call(signal, exec.agent, (live) => live.client.callTool('list_toolsets', {}))
+        if (result.isError) return { ok: false, text: result.text, problem: { code: 'ue_tool_error', message: result.text } }
+        const catalog = parseToolsetCatalog(result.text)
+        if (catalog.length === 0) {
+          // The engine answered with something this parser does not recognise. Hand back the raw
+          // text (bounded) and say so, rather than reporting an empty catalogue as a fact.
+          const bounded = bound(result.text)
+          return {
+            ok: true,
+            toolsetCount: 0,
+            matchedCount: 0,
+            returned: 0,
+            offset: 0,
+            limit: 0,
+            namespaces: [],
+            toolsets: [],
+            text: bounded.text,
+            truncated: bounded.truncated,
+            note: 'The editor answered list_toolsets with text this bridge could not parse; the raw payload is shown instead.',
+          }
+        }
+        const matched = filter === undefined
+          ? catalog
+          : catalog.filter((entry) => entry.name.toLowerCase().includes(filter) || (entry.description ?? '').toLowerCase().includes(filter))
+        const total = matched.length
+        const offset = Math.min(readInteger(args.offset, 0, 0, Math.max(total - 1, 0)), Math.max(total - 1, 0))
+        const limit = readInteger(args.limit, 30, 1, 120)
+        const page = matched.slice(offset, offset + limit)
+        const nextOffset = offset + page.length < total ? offset + page.length : undefined
+        const { namespaces, truncated } = namespaceCounts(matched)
+        return {
+          ok: true,
+          toolsetCount: catalog.length,
+          matchedCount: total,
+          returned: page.length,
+          offset,
+          limit,
+          ...(nextOffset === undefined ? {} : { nextOffset }),
+          namespaces,
+          ...(truncated ? { namespacesTruncated: true } : {}),
+          toolsets: page.map((entry) => ({
+            name: entry.name,
+            ...(includeDescriptions ? clipDescription(entry.description, TOOLSET_DESCRIPTION_LIMIT) : {}),
+          })),
+          note: nextOffset === undefined
+            ? 'Pass a toolset name to ue_describe_toolsets to read its tools.'
+            : `Next page: offset=${nextOffset}. Use filter to narrow the list instead of paging through it.`,
+        }
+      } catch (error) {
+        return { ok: false, problem: problemOf(error) }
+      }
+    },
+  })
+
+  const describeToolsets = defineTool({
+    name: 'ue_describe_toolsets',
+    description:
+      'List the tools of one or more UE 5.9 toolsets, with each tool\'s read/write annotation. One call can name up to 20 toolsets; the tools are returned as one paged list, defaulting to 20 names per page. Use `ue_describe_tools` to read a tool\'s full input/output schema.',
+    parameters: objectSchema(
+      {
+        toolset_names: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Exact toolset names, 1-20, for example ["Engine.LogSubsystem"], as reported by ue_list_toolsets.',
+        },
+        offset: {
+          type: 'integer',
+          description: 'Zero-based index of the first tool to return across all requested toolsets. Defaults to 0; use `nextOffset` from the previous page.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Page size, 1-100. Defaults to 20.',
+        },
+      },
+      ['toolset_names'],
+    ),
+    output: {
+      schema: objectSchema(
+        {
+          ok: { type: 'boolean' },
+          requested: { type: 'array', items: { type: 'string' } },
+          toolsets: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          toolCount: { type: 'integer' },
+          offset: { type: 'integer' },
+          limit: { type: 'integer' },
+          nextOffset: { type: 'integer' },
+          errors: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          note: { type: 'string' },
+          text: { type: 'string' },
+          truncated: { type: 'boolean' },
+          problem: { type: 'object', additionalProperties: true },
+        },
+        ['ok'],
+      ),
+      render: (_args, value) => {
+        const payload = value     
+                      
+                                                                 
+                                                                                                       
+                                                             
                          
                              
                        
                                         
+                       
          
         if (payload.ok !== true) {
-          return [{ type: 'text', text: `describe_toolset failed: ${payload.problem?.message ?? 'unknown error'}` }]
+          const errors = (payload.errors ?? []).map((entry) => `${entry.name ?? '?'}: ${entry.message ?? ''}`).join('; ')
+          return [{ type: 'text', text: `describe_toolsets failed: ${errors.length > 0 ? errors : payload.problem?.message ?? 'unknown error'}` }]
         }
-        if (payload.tool !== undefined) {
-          return textOfValue(`schema of ${payload.tool.name}`, payload.tool)
-        }
-        const head = `${payload.toolset} �?${payload.toolCount ?? 0} tool(s)${payload.nextOffset === undefined ? '' : `, showing ${payload.offset ?? 0}-${payload.nextOffset - 1}`}`
-        const lines = (payload.tools ?? []).map((entry) => `- ${entry.name}${entry.description === undefined ? '' : `: ${entry.description}`}`)
-        return [{ type: 'text', text: `${head}\n${lines.join('\n')}${payload.note === undefined ? '' : `\n${payload.note}`}` }]
+        if (payload.tools === undefined) return textOfValue('describe_toolsets returned raw text', value)
+        const header = (payload.toolsets ?? []).map((entry) => `${entry.name} (${entry.toolCount ?? 0})`).join(', ')
+        const lines = payload.tools.map((entry) => {
+          const bare = typeof entry.name === 'string' ? entry.name.split('.').pop() ?? entry.name : '?'
+          const mode = entry.accessMode === undefined ? '' : ` [${entry.accessMode}]`
+          return `- ${bare}${mode}${entry.description === undefined ? '' : `: ${entry.description}`}`
+        })
+        const footer = [
+          payload.nextOffset === undefined ? '' : `Next page: offset=${payload.nextOffset}.`,
+          ...(payload.errors ?? []).map((entry) => `error ${entry.name}: ${entry.message}`),
+          payload.note ?? '',
+        ].filter((line) => line.length > 0).join('\n')
+        return [{ type: 'text', text: `${header}\n${lines.join('\n')}\n${footer}` }]
       },
     },
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       const signal = exec.signal ?? new AbortController().signal
-      const toolsetName = typeof args.toolset_name === 'string' ? args.toolset_name.trim() : ''
-      if (toolsetName.length === 0) throw new Error('toolset_name must be a non-empty string')
-      const wantedTool = typeof args.tool_name === 'string' && args.tool_name.trim().length > 0 ? args.tool_name.trim() : undefined
+      const requested = readNameList(args.toolset_names, 'toolset_names', 1, 20)
       try {
-        const { value: result } = await bridge.call(signal, exec.agent, (live) => live.client.callTool('describe_toolset', { toolset_name: toolsetName }))
+        const { value: result } = await bridge.call(signal, exec.agent, (live) =>
+          live.client.callTool('describe_toolsets', { toolset_names: requested }))
         if (result.isError) {
-          return { ok: false, toolset: toolsetName, text: result.text, problem: { code: 'ue_tool_error', message: result.text } }
+          return { ok: false, requested, errors: [{ name: requested.join(', '), message: result.text }], problem: { code: 'ue_tool_error', message: result.text } }
         }
-
-        const parsed = parseToolsetSchema(result.text)
-        if (parsed === undefined) {
-          // The engine answered with something that is not a toolset schema; hand it back bounded
-          // and say so, rather than pretending the toolset has no tools.
+        const parsed = parseDescribeToolsetsResponse(result.text)
+        const errors = parsed.errors.map((entry) => ({ name: entry.name, ...summarizeToolsetError(entry.message) }))
+        if (!parsed.parsed) {
           const bounded = bound(result.text)
           return {
             ok: true,
-            toolset: toolsetName,
+            requested,
+            toolsets: [],
+            tools: [],
+            toolCount: 0,
+            offset: 0,
+            limit: 0,
+            errors,
             text: bounded.text,
             truncated: bounded.truncated,
-            note: 'The editor did not return parsable toolset JSON; the raw text is shown instead.',
+            note: 'The editor did not return the documented {toolsets, errors} JSON; the raw text is shown instead.',
           }
         }
-
-        const header = {
-          toolset: parsed.name ?? toolsetName,
-          ...(parsed.version === undefined ? {} : { version: parsed.version }),
-          ...(parsed.description === undefined ? {} : { description: parsed.description }),
-          toolCount: parsed.tools.length,
-        }
-
-        if (wantedTool !== undefined) {
-          const bare = bareToolName(wantedTool).toLowerCase()
-          const match = parsed.tools.find((tool) => tool.name === wantedTool)
-            ?? parsed.tools.find((tool) => bareToolName(tool.name).toLowerCase() === bare)
-          if (match === undefined) {
-            return {
-              ok: false,
-              ...header,
-              problem: {
-                code: 'tool_not_in_toolset',
-                message: `No tool named ${wantedTool} in ${parsed.name ?? toolsetName}`,
-                hint: `Available: ${parsed.tools.map((tool) => bareToolName(tool.name)).join(', ')}`,
-              },
-            }
-          }
-          // A single tool's schema is returned in full: that is the point of asking by name.
-          return {
-            ok: true,
-            ...header,
-            tool: {
-              name: match.name,
-              ...(match.description === undefined ? {} : { description: match.description }),
-              ...(match.inputSchema === undefined ? {} : { inputSchema: match.inputSchema }),
-              ...(match.outputSchema === undefined ? {} : { outputSchema: match.outputSchema }),
-            },
-          }
-        }
-
-        const total = parsed.tools.length
-        const offset = Math.min(Math.max(Number.isInteger(args.offset) ? Number(args.offset) : 0, 0), Math.max(total - 1, 0))
-        const limit = Math.min(Math.max(Number.isInteger(args.limit) ? Number(args.limit) : 20, 1), 100)
-        const page = parsed.tools.slice(offset, offset + limit)
+        const found = parsed.value?.toolsets ?? []
+        // Flatten in request order so a page boundary is predictable for the caller.
+        const ordered = requested
+          .map((name) => found.find((entry) => entry.name === name))
+          .filter((entry)                         => entry !== undefined)
+        const flat = ordered.flatMap((toolset) => toolset.tools.map((tool) => ({ toolset: toolset.name, tool })))
+        const total = flat.length
+        const offset = Math.min(readInteger(args.offset, 0, 0, Math.max(total - 1, 0)), Math.max(total - 1, 0))
+        const limit = readInteger(args.limit, 20, 1, 100)
+        const page = flat.slice(offset, offset + limit)
         const nextOffset = offset + page.length < total ? offset + page.length : undefined
         return {
-          ok: true,
-          ...header,
+          ok: ordered.length > 0,
+          requested,
+          toolsets: ordered.map((toolset) => ({
+            name: toolset.name,
+            ...(toolset.version === undefined ? {} : { version: toolset.version }),
+            ...clipDescription(toolset.description, DESCRIBED_TOOL_DESCRIPTION_LIMIT),
+            toolCount: toolset.tools.length,
+          })),
+          tools: page.map((entry) => {
+            const accessMode = accessModeOf(entry.tool.annotations)
+            return {
+              toolset: entry.toolset,
+              name: entry.tool.name,
+              ...clipDescription(entry.tool.description, DESCRIBED_TOOL_DESCRIPTION_LIMIT),
+              ...(accessMode === undefined ? {} : { accessMode }),
+            }
+          }),
+          toolCount: total,
           offset,
           limit,
           ...(nextOffset === undefined ? {} : { nextOffset }),
-          tools: page.map((tool) => ({
-            name: tool.name,
-            ...(tool.description === undefined ? {} : { description: tool.description }),
-            hasInputSchema: tool.inputSchema !== undefined,
-            hasOutputSchema: tool.outputSchema !== undefined,
-          })),
-          note: 'Names only. Call again with tool_name to read one tool\'s complete input and output schema.'
-            + (nextOffset === undefined ? '' : ` Next page: offset=${nextOffset}.`),
+          errors,
+          ...(ordered.length === 0
+            ? { note: 'None of the requested toolsets was found. Check the exact name with ue_list_toolsets (names are case-sensitive and dotted, e.g. Engine.LogSubsystem).' }
+            : { note: 'Names and access modes only. Call ue_describe_tools with a fully qualified name (Toolset.Tool) for the complete input and output schema.' }),
         }
       } catch (error) {
-        return { ok: false, toolset: toolsetName, problem: problemOf(error) }
+        return { ok: false, requested, errors: [], problem: problemOf(error) }
+      }
+    },
+  })
+
+  const describeTools = defineTool({
+    name: 'ue_describe_tools',
+    description:
+      'Return the complete input and output schema of up to 10 UE 5.9 editor tools. Schemas can be large (a big toolset tool is several KB), so ask only for the tools you are about to call.',
+    parameters: objectSchema(
+      {
+        tool_names: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Qualified tool names, 1-10, in the form Toolset.Tool — for example ["Engine.LogSubsystem.GetLogEntries"]. Get the names from ue_describe_toolsets. A top-level tool name (e.g. "list_toolsets") also works.',
+        },
+      },
+      ['tool_names'],
+    ),
+    output: {
+      schema: objectSchema(
+        {
+          ok: { type: 'boolean' },
+          tools: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          errors: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          note: { type: 'string' },
+          problem: { type: 'object', additionalProperties: true },
+        },
+        ['ok'],
+      ),
+      render: (_args, value) => {
+        const payload = value     
+                      
+                                                                                                            
+                                                             
+                       
+                                        
+         
+        if (payload.ok !== true) {
+          const errors = (payload.errors ?? []).map((entry) => `${entry.name ?? '?'}: ${entry.message ?? ''}`).join('; ')
+          return [{ type: 'text', text: `describe_tools failed: ${errors.length > 0 ? errors : payload.problem?.message ?? 'unknown error'}` }]
+        }
+        const blocks = (payload.tools ?? []).map((tool) => {
+          const mode = tool.accessMode === undefined ? '' : ` [${tool.accessMode}]`
+          const properties = (tool.inputSchema                                                        )?.properties
+          const headers = properties === undefined ? '' : `\narguments: ${Object.keys(properties).join(', ')}`
+          return `${tool.name}${mode}${headers}\n${JSON.stringify(tool, null, 2)}`
+        })
+        const footer = [payload.note ?? '', ...(payload.errors ?? []).map((entry) => `error ${entry.name}: ${entry.message}`)].filter((line) => line.length > 0).join('\n')
+        return [{ type: 'text', text: `${blocks.join('\n\n')}\n\n${footer}` }]
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const signal = exec.signal ?? new AbortController().signal
+      const requested = readNameList(args.tool_names, 'tool_names', 1, 10)
+      try {
+        const { value: result } = await bridge.call(signal, exec.agent, (live) =>
+          live.client.callTool('describe_tools', { tool_names: requested }))
+        if (result.isError) {
+          return { ok: false, tools: [], errors: [{ name: requested.join(', '), message: result.text }], problem: { code: 'ue_tool_error', message: result.text } }
+        }
+        const parsed = parseDescribeToolsResponse(result.text)
+        if (!parsed.parsed) {
+          return {
+            ok: false,
+            tools: [],
+            errors: [],
+            problem: {
+              code: 'ue_protocol_error',
+              message: 'The editor did not return the documented {tools, errors} JSON',
+              detail: bound(result.text).text,
+            },
+          }
+        }
+        const found = parsed.value?.tools ?? []
+        const notFound = parsed.errors.length > 0
+        return {
+          ok: found.length > 0,
+          tools: found.map((tool) => {
+            const accessMode = accessModeOf(tool.annotations)
+            return {
+              name: tool.name,
+              ...(tool.description === undefined ? {} : { description: tool.description }),
+              ...(accessMode === undefined ? {} : { accessMode }),
+              ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
+              ...(tool.inputSchema === undefined ? {} : { inputSchema: tool.inputSchema }),
+              ...(tool.outputSchema === undefined ? {} : { outputSchema: tool.outputSchema }),
+            }
+          }),
+          errors: parsed.errors,
+          ...(notFound
+            ? { note: 'A toolset tool needs its fully qualified name (Toolset.Tool), for example Engine.LogSubsystem.GetLogEntries; a top-level tool uses its bare name. Get the exact names from ue_describe_toolsets.' }
+            : {}),
+        }
+      } catch (error) {
+        return { ok: false, tools: [], errors: [], problem: problemOf(error) }
       }
     },
   })
@@ -728,21 +1267,25 @@ export function createToolDefinitions(bridge          , options                 
   const call = defineTool({
     name: 'ue_call',
     description:
-      'Call one tool exposed by the UE 5.8 editor. Give `tool_name` alone to call an advertised tool, or add `toolset_name` to dispatch a toolset tool through the engine\'s call_tool. The editor\'s own failure text (including Python tracebacks) is returned unchanged.',
+      'Call one tool exposed by the UE 5.9 editor. Give `tool_name` alone to call a top-level tool, or add `toolset_name` to dispatch a toolset tool through the engine\'s call_tool. The editor\'s own failure text (including Python tracebacks) is returned unchanged.',
     parameters: objectSchema(
       {
         tool_name: {
           type: 'string',
-          description: 'Tool name to invoke. For a toolset tool this is the bare name (for example get_log_entries); for a top-level tool it is the advertised name (for example list_toolsets).',
+          description: 'Tool name to invoke. For a toolset tool this is the bare name (for example GetLogEntries), or the qualified name together with toolset_name; for a top-level tool it is the advertised name (for example list_toolsets).',
         },
         toolset_name: {
           type: 'string',
-          description: 'Optional toolset that owns the tool, for example LogsToolset. Omit it for a tool advertised by ue_list_tools.',
+          description: 'Optional toolset that owns the tool, for example Engine.LogSubsystem. Omit it for a top-level tool: an unknown name then comes back as the editor\'s own "Tool \'X\' not found".',
         },
         arguments: {
           type: 'object',
           additionalProperties: true,
-          description: 'The tool\'s own parameters. Omit or use {} when the tool takes none; call ue_describe_toolset to read the exact schema first.',
+          description: 'The tool\'s own parameters. Omit or use {} when the tool takes none; call ue_describe_tools to read the exact schema first.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Per-call timeout in milliseconds, 1000-600000. Raise it for compile/PIE/render work; the default comes from the plugin config (30000).',
         },
       },
       ['tool_name'],
@@ -758,16 +1301,38 @@ export function createToolDefinitions(bridge          , options                 
           truncated: { type: 'boolean' },
           totalChars: { type: 'integer' },
           structured: {},
+          contentBlocks: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          contentNote: { type: 'string' },
+          blocked: { type: 'boolean' },
+          blockReason: { type: 'string' },
           problem: { type: 'object', additionalProperties: true },
         },
         ['ok', 'tool'],
       ),
       render: (_args, value) => {
-        const payload = value                                                                                          
-        const head = payload.ok === true
-          ? `${payload.tool}${payload.isError === true ? ' returned an editor error' : ' succeeded'}${payload.truncated === true ? ' (output truncated)' : ''}`
-          : `${payload.tool} did not run`
-        return [{ type: 'text', text: `${head}\n${payload.text ?? ''}` }]
+        const payload = value     
+                      
+                       
+                           
+                       
+                             
+                           
+                              
+                                                                  
+                                                       
+         
+        if (payload.ok !== true) {
+          const hint = payload.problem?.hint === undefined ? '' : `\n${payload.problem.hint}`
+          return [{ type: 'text', text: `${payload.tool} did not run: ${payload.problem?.message ?? 'unknown error'}${hint}` }]
+        }
+        if (payload.blocked === true) {
+          return [{ type: 'text', text: `${payload.tool} did not run: the editor is busy (${payload.blockReason ?? 'blocked'}). Nothing changed; retry when it is idle.\n${payload.text ?? ''}` }]
+        }
+        const head = `${payload.tool}${payload.isError === true ? ' returned an editor error' : ' succeeded'}${payload.truncated === true ? ' (output truncated)' : ''}`
+        const media = (payload.contentBlocks ?? []).length === 0
+          ? ''
+          : `\n[${(payload.contentBlocks ?? []).map((block) => `${block.type}${block.bytes === undefined ? '' : ` ${block.bytes} bytes`}`).join(', ')}]`
+        return [{ type: 'text', text: `${head}\n${payload.text ?? ''}${media}` }]
       },
     },
     presentCall: (args) => ({
@@ -778,31 +1343,98 @@ export function createToolDefinitions(bridge          , options                 
     }),
     async execute(args, exec) {
       const signal = exec.signal ?? new AbortController().signal
-      const toolName = typeof args.tool_name === 'string' ? args.tool_name.trim() : ''
-      if (toolName.length === 0) throw new Error('tool_name must be a non-empty string')
-      const toolsetName = typeof args.toolset_name === 'string' && args.toolset_name.trim().length > 0
+      const requestedName = typeof args.tool_name === 'string' ? args.tool_name.trim() : ''
+      if (requestedName.length === 0) throw new Error('tool_name must be a non-empty string')
+      const requestedToolset = typeof args.toolset_name === 'string' && args.toolset_name.trim().length > 0
         ? args.toolset_name.trim()
         : undefined
+      const bounded = (value        )         => Math.min(Math.max(value, 1_000), 600_000)
+      const timeoutMs = typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)
+        ? bounded(Math.trunc(args.timeout_ms))
+        : undefined
       const toolArguments = readArguments(args.arguments)                                     
+
+      // Local name validation. The engine would answer these too, but with text that does not say
+      // what to change ("Tool 'Engine.LogSubsystem.GetLogEntries' not found"), and a round trip is
+      // not needed to notice a qualified name without its toolset.
+      let toolName = requestedName
+      let toolsetName = requestedToolset
+      if (toolsetName !== undefined) {
+        if (toolName.startsWith(`${toolsetName}.`)) toolName = toolName.slice(toolsetName.length + 1)
+        if (toolName.includes('.')) {
+          return {
+            ok: false,
+            tool: requestedName,
+            toolset: toolsetName,
+            problem: {
+              code: 'bad_tool_name',
+              message: `"${toolName}" still contains a dot after removing the "${toolsetName}." prefix`,
+              hint: 'Pass the bare tool name in tool_name (e.g. GetLogEntries) and put the toolset in toolset_name (e.g. Engine.LogSubsystem).',
+            },
+          }
+        }
+      } else if (toolName.includes('.')) {
+        return {
+          ok: false,
+          tool: toolName,
+          problem: {
+            code: 'bad_tool_name',
+            message: `"${toolName}" looks like a toolset tool, but no toolset_name was given`,
+            hint: 'Toolset tools are dispatched through toolset_name: pass toolset_name "Engine.LogSubsystem" with tool_name "GetLogEntries". Only top-level tools (call_tool, list_toolsets, …) are called by name alone.',
+          },
+        }
+      }
+
       try {
         const { value: result } = await bridge.call(signal, exec.agent, async (live) => {
-          if (toolsetName === undefined) return live.client.callTool(toolName, toolArguments)
-          return live.client.callTool('call_tool', {
-            toolset_name: toolsetName,
-            tool_name: toolName,
-            ...(toolArguments === undefined ? {} : { arguments: toolArguments }),
-          })
+          if (toolsetName !== undefined) {
+            return live.client.callTool(
+              'call_tool',
+              {
+                toolset_name: toolsetName,
+                tool_name: toolName,
+                ...(toolArguments === undefined ? {} : { arguments: toolArguments }),
+              },
+              timeoutMs,
+            )
+          }
+          // A meta-tool is addressable by name; a top-level tool in tool-search mode is not, so the
+          // engine's own dispatcher is the fallback (it answers `Tool 'X' not found` as a tool-level
+          // error instead of a -32602 protocol error). Direct first keeps the tool-search-off case —
+          // where `call_tool` is not registered at all — working with a single round trip.
+          if (META_TOOL_NAMES.has(toolName)) return live.client.callTool(toolName, toolArguments, timeoutMs)
+          try {
+            return await live.client.callTool(toolName, toolArguments, timeoutMs)
+          } catch (error) {
+            const code = (error                     ).code
+            const message = (error                        ).message ?? ''
+            if (code !== 'ue_rpc_error' || !message.startsWith('Unknown tool:')) throw error
+            return live.client.callTool(
+              'call_tool',
+              { tool_name: toolName, ...(toolArguments === undefined ? {} : { arguments: toolArguments }) },
+              timeoutMs,
+            )
+          }
         })
-        const bounded = bound(result.text)
+        const text = bound(result.text)
+        const blockReason = result.isError ? blockedToolReason(result.text) : undefined
+        const contentBlocks = summarizeContentBlocks(result.otherContent)
         return {
           ok: true,
           tool: toolName,
           ...(toolsetName === undefined ? {} : { toolset: toolsetName }),
           isError: result.isError,
-          text: bounded.text,
-          truncated: bounded.truncated,
-          totalChars: bounded.totalChars,
+          text: text.text,
+          truncated: text.truncated,
+          totalChars: text.totalChars,
           ...(result.structured === undefined ? {} : { structured: result.structured }),
+          ...(contentBlocks.length === 0 ? {} : { contentBlocks }),
+          ...(contentBlocks.length === 0
+            ? {}
+            : {
+                contentNote: 'Non-text blocks are reported by type, MIME type and size only; their payload is never inlined. With bDumpMediaToDisk=True the editor also writes them under Saved/ModelContextProtocol of the project.',
+              }),
+          ...(blockReason === undefined ? {} : { blocked: true, blockReason }),
         }
       } catch (error) {
         return {
@@ -815,7 +1447,7 @@ export function createToolDefinitions(bridge          , options                 
     },
   })
 
-  return [status, listTools, listToolsets, describeToolset, call]
+  return [status, listTools, listToolsets, describeToolsets, describeTools, call]
 }
 
 /** Describe an endpoint for a diagnostic line. */

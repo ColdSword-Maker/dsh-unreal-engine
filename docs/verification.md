@@ -1,9 +1,20 @@
-# Verification — real UE 5.8 round trip through DSH
+# Verification — real UE round trips through DSH
 
-This document records one real end-to-end pass: a **DeepSeek Harness agent** calling **`ue_*`
-tools**, which issue **JSON-RPC over HTTP** to the **UE 5.8.4 editor process**, and the editor's own
-toolset code producing the answer. Nothing below is simulated; the outputs are the tool results as
-the agent received them.
+This document records real end-to-end passes: a **DeepSeek Harness agent** calling **`ue_*` tools**,
+which issue **JSON-RPC over HTTP** to a **UE editor process**, and the editor's own toolset code
+producing the answer. Nothing below is simulated; the outputs are the tool results as the agent
+received them.
+
+Two rounds are recorded:
+
+- **§1-§10 — UE 5.8.4, plugin 0.1.x.** The original build-out. Kept verbatim as history: it is what
+  the 5.8 engine did, and several defects fixed there are referenced from the code.
+- **§11 — UE 5.9.0, plugin 0.2.0.** The 5.9 upgrade: new meta-tools, a 120-toolset catalogue, the
+  instance block in `initialize._meta`, and the session/blocked-call semantics that changed.
+
+The 5.8 transcripts below use tool names that no longer exist in 0.2.0 (`ue_describe_toolset`,
+`EditorToolset.LogsToolset`, the `category` argument). They are history, not current behaviour —
+§11 is the current shape.
 
 - Date: 2026-10-25 (Asia/Shanghai)
 - DSH: Desktop build, profile `desktop` (`C:\Users\Dojho\.dsh\profiles\desktop`)
@@ -354,3 +365,326 @@ Next page: offset=8.
 - `ue_describe_toolset`: paging and `tool_name` as shown in §10.2.
 - Unchanged by this round: endpoint discovery, JSON-RPC session handling, timeout/error
   classification, `endpoint_stale` self-healing, and `ue_call` passthrough (§1-§8 still hold).
+
+---
+
+## 11. UE 5.9 upgrade round (plugin 0.2.0)
+
+- Date: 2026-12-13 (Asia/Shanghai)
+- Engine: Unreal Engine **5.9.0-61469031**, branch `//UE5/Release-5.9`, at `D:\Unreal Engine\UE_5.9`
+- Editor process: `UnrealEditor.exe "D:\Unreal Engine\Unreal Engine Project\Test01\Test01.uproject"`
+  (PID 9224), started with **no MCP command-line flags** — the server came up from the engine's own
+  `bAutoStartServer=True`
+- Endpoint: `http://127.0.0.1:8000/mcp` (engine default port), discovered through the per-user ini
+- Plugin: `@local/dsh-unreal-engine` 0.2.0, reinstalled with `plugin_manager remove_bundle` +
+  `install_bundle`; each generation confirmed through `ue_status.pluginVersion`
+- Note: a 5.8.4 install and its fixture project still exist on this machine. This round did not
+  touch them; the 5.8 fixture editor was not running, so the only live endpoint was 5.9.
+
+### 11.1 What 5.9 changed on the wire (measured, not assumed)
+
+`initialize` result, `_meta` included (one-off probe script, not part of the repo):
+
+```json
+{
+  "protocolVersion": "2025-11-25",
+  "serverInfo": { "name": "unreal-mcp", "title": "", "version": "5.9.0-61469031" },
+  "_meta": {
+    "com.epicgames.unrealengine/instance": {
+      "instanceId": "5a3a9dbe-4af2-bc9e-aac6-28809172d108",
+      "processId": 9224,
+      "engineVersion": "5.9.0-61469031",
+      "engineBranch": "//UE5/Release-5.9",
+      "engineChangelist": 61469031,
+      "projectName": "Test01",
+      "engineDirectory": "D:/Unreal Engine/UE_5.9/Engine/",
+      "projectDirectory": "D:/Unreal Engine/Unreal Engine Project/Test01/",
+      "projectFile": "D:/Unreal Engine/Unreal Engine Project/Test01/Test01.uproject"
+    }
+  }
+}
+```
+
+`tools/list` advertises exactly four meta-tools — `call_tool`, `describe_tools`,
+`describe_toolsets`, `list_toolsets`. 5.8's `describe_toolset` is gone: calling it directly answers
+HTTP 400 `{"code":-32602,"message":"Unknown tool: describe_toolset"}`.
+
+`list_toolsets` returned **45,135 characters / 578 lines / 120 toolsets across 65 namespaces**
+(`EditorToolset` = 20). 144 lines start with `- `, but only **120** of them are dotted identifiers:
+the other 24 are bullets inside descriptions (`- Pin: "NodeName.PinName", …`, `- Graph: …`), and 367
+continuation lines start at **column 0**, which the 5.8 parser dropped.
+
+### 11.2 Transport self-check (`node scripts/verify-ue.mjs`)
+
+```
+== discovery ==
+  candidate http://127.0.0.1:8000/mcp  [config.endpoint] plugin config `endpoint`
+  candidate http://127.0.0.1:8765/mcp  [editor-log] …UE5BridgeFixture.log: "Starting MCP server on port 8765"
+  project   D:\Vibe Coding\ue-fixture\UE5BridgeFixture.uproject
+            declared in .uproject: ModelContextProtocol, EditorToolset
+            explicitly disabled: none
+            not written in .uproject: none (absence is not "disabled")
+            mcp ini: …\EditorPerProjectUserSettings.ini  section=/Script/ModelContextProtocolEngine.ModelContextProtocolSettings autoStart=true port=8765
+            log: …\UE5BridgeFixture.log  mcpPort=8765 toolSearch=enabled toolsets=19
+  user ini  C:\Users\…\UnrealEngine\5.9\Saved\Config\WindowsEditor\EditorPerProjectUserSettings.ini  engine=5.9 section=/Script/ModelContextProtocol.ModelContextProtocolSettings autoStart=unset port=8000
+  user ini  C:\Users\…\UnrealEngine\5.8\Saved\Config\WindowsEditor\EditorPerProjectUserSettings.ini  engine=5.8 section=/Script/ModelContextProtocolEngine.ModelContextProtocolSettings autoStart=true port=8000
+
+== connected ==
+  http://127.0.0.1:8000/mcp [config.endpoint] protocol=2025-11-25 server=unreal-mcp 5.9.0-61469031 sessionChars=32
+  engine=5.9.0-61469031 cl=61469031 pid=9224 project=Test01
+
+  PASS  initialize handshake returned a session id — 32 chars
+  PASS  tools/list is exactly call_tool, describe_tools, describe_toolsets, list_toolsets — call_tool, describe_tools, describe_toolsets, list_toolsets
+  PASS  list_toolsets parses at least 100 toolsets — 120 toolset(s), 45135 chars of editor text
+  PASS  every parsed toolset name is a dotted identifier — 120 unique names
+  PASS  every parsed toolset has a description (column-0 continuations folded) — 0 without description, longest 3622 chars
+  PASS  ue_describe_toolsets(Engine.LogSubsystem) returns 4 tools — toolCount=4 page=4
+  PASS  GetLogEntries is annotated read and SetVerbosity write — GetLogEntries=read SetVerbosity=write
+  PASS  ue_describe_tools returns the complete GetLogEntries schema — args=logCategory,pattern,maxEntries,logFilePath,maxCharsPerEntry returnValue=array annotations={"accessMode":"read","readOnlyHint":true}
+  PASS  ue_describe_toolsets(Nope.Nope) fails with a bounded, catalogue-free message — 153 chars, availableToolsetCount=120: Toolset 'Nope.Nope' not found. 120 toolsets are registered; use ue_list_toolsets (filter/offset/limit) to page through them instead of copying them here.
+  PASS  ue_call(Engine.LogSubsystem, GetLogEntries, maxEntries:2) returns 2 entries — isError=false structured.returnValue.length=2
+  PASS  ue_call(NoSuchTool) returns the editor's own error text — "Tool 'NoSuchTool' not found"
+  PASS  ue_status reports engine 5.9 identity, project file and live toolsets — serverVersion=5.9.0-61469031 cl=61469031 instanceId=5a3a9dbe-4af2-bc9e-aac6-28809172d108 pid=9224 projectFile=D:/Unreal Engine/Unreal Engine Project/Test01/Test01.uproject live.toolsetCount=120 hasEditorToolset=true
+  PASS  ue_list_toolsets default payload is under 12000 characters — 8186 chars, toolsetCount=120, returned=30, namespaces=40
+
+== summary ==
+  13/13 checks passed
+  120 toolset(s), 30 in the default page, 4 meta-tools, protocol 2025-11-25
+```
+
+Exit code `0`. The two `user ini` lines are this machine's real 5.8 **and** 5.9 installs: 5.9 is
+listed first and carries the new section name.
+
+Negative cases:
+
+```
+> node scripts/verify-ue.mjs --endpoint http://127.0.0.1:9/mcp
+NO EDITOR: editor_not_running: No running UE editor MCP endpoint answered the initialize handshake
+hint: The configured endpoint http://127.0.0.1:9/mcp did not answer. Start that editor, or remove `endpoint`
+      from the plugin config so the bridge can discover the port instead.
+detail: http://127.0.0.1:9/mcp [config.endpoint] endpoint_unreachable: … is not accepting MCP requests (network error)
+exit code 2
+
+> node scripts/verify-ue.mjs --endpoint http://127.0.0.1:8123/mcp
+NO EDITOR: editor_not_running: No running UE editor MCP endpoint answered the initialize handshake
+detail: http://127.0.0.1:8123/mcp [config.endpoint] editor_not_running: … is not accepting MCP requests (ECONNREFUSED)
+exit code 2
+```
+
+Port 9 is on the Fetch specification's blocked-port list, so `fetch` rejects it as `bad port` before
+any socket work and the candidate is classified `endpoint_unreachable`; port 8123 is a genuinely
+closed port and yields `ECONNREFUSED` → `editor_not_running`. Both fail the run overall with
+`editor_not_running` and exit `2`.
+
+### 11.3 DSH round trip (agent → tool → editor → agent)
+
+`ue_status` (abridged: live namespaces and samples are cut, the rest is verbatim):
+
+```json
+{
+  "connected": true,
+  "pluginVersion": "0.2.0",
+  "endpoint": "http://127.0.0.1:8000/mcp",
+  "port": 8000,
+  "source": "user-ini",
+  "protocolVersion": "2025-11-25",
+  "serverName": "unreal-mcp",
+  "serverVersion": "5.9.0-61469031",
+  "sessionId": "878485e94af76015e54c2f820b05d4b9",
+  "engineVersion": "5.9.0-61469031",
+  "engineBranch": "//UE5/Release-5.9",
+  "engineChangelist": 61469031,
+  "instanceId": "5a3a9dbe-4af2-bc9e-aac6-28809172d108",
+  "processId": 9224,
+  "projectName": "Test01",
+  "projectFile": "D:/Unreal Engine/Unreal Engine Project/Test01/Test01.uproject",
+  "toolCount": 4,
+  "tools": ["call_tool", "describe_tools", "describe_toolsets", "list_toolsets"],
+  "live": { "toolsetCount": 120, "hasEditorToolset": true, "namespacesTruncated": true,
+            "namespaces": [{ "name": "EditorToolset", "count": 20 }, { "name": "SequencerScripting", "count": 13 }, "…"] },
+  "project": { "uprojectPath": "D:\\Unreal Engine\\Unreal Engine Project\\Test01\\Test01.uproject",
+               "declared": [], "explicitlyDisabled": [],
+               "notDeclared": ["ModelContextProtocol", "EditorToolset"] },
+  "mcpConfig": {
+    "file": "C:\\Users\\…\\UnrealEngine\\5.9\\Saved\\Config\\WindowsEditor\\EditorPerProjectUserSettings.ini",
+    "section": "/Script/ModelContextProtocol.ModelContextProtocolSettings",
+    "source": "user-ini",
+    "autoStart": true, "autoStartSource": "engine-default",
+    "port": 8000, "urlPath": "/mcp",
+    "engineDefaults": { "file": "D:\\Unreal Engine\\UE_5.9\\Engine\\Config\\BaseEditorPerProjectUserSettings.ini", "autoStart": true }
+  },
+  "editorLog": { "port": 8000, "urlPath": "/mcp",
+                 "mcpPortLine": "Starting MCP server on port 8000 at URL path '/mcp'",
+                 "pluginMounted": true, "toolSearchMode": "enabled",
+                 "metaToolCount": 4, "toolsetCount": 120 },
+  "attempts": [
+    { "url": "http://127.0.0.1:8765/mcp", "source": "editor-log", "ok": false, "errorCode": "editor_not_running",
+      "message": "http://127.0.0.1:8765/mcp is not accepting MCP requests (ECONNREFUSED)" },
+    { "url": "http://127.0.0.1:8000/mcp", "source": "user-ini", "ok": true }
+  ],
+  "notes": [],
+  "suggestions": []
+}
+```
+
+Three details worth reading carefully:
+
+- `source: "user-ini"` and the `attempts` list: the endpoint was discovered (8765 from the old
+  fixture log tried first, then 8000 from the per-user ini), so this run covers discovery, not just a
+  pinned URL.
+- `notDeclared: ["ModelContextProtocol", "EditorToolset"]` with `declared: []` and
+  `suggestions: []`: the project writes neither plugin, 5.9 enables both by default, and the plugin
+  reports that state without claiming anything is missing.
+- `autoStart: true` with `autoStartSource: "engine-default"`: no project ini and no user-ini value,
+  so the effective answer comes from the engine's own `BaseEditorPerProjectUserSettings.ini`.
+
+`ue_list_tools`:
+
+```
+editor advertises 4 tool(s): tool search is on, so only the meta-tools are listed
+ok true, toolCount 4, toolSearchMode true, metaToolCount 4, nativeToolCount 0, mirrored []
+note: Tool search is on (the 5.9 default): tools/list advertises only 4 meta-tools. Use
+      ue_list_toolsets → ue_describe_toolsets → ue_describe_tools → ue_call to reach editor tools.
+```
+
+`ue_list_toolsets` (`include_descriptions: false` so the render stays short; the counts are the
+default page):
+
+```
+UE 5.9 toolsets: 120 total, 120 matched, showing 30
+- EaseCurveTool.EaseCurveToolSubsystem
+…
+- Engine.LogSubsystem
+namespaces: EditorToolset(20) SequencerScripting(13) IKRigEditor(5) NiagaraToolsets(5) GASToolsets(4)
+            PerfToolset(4) Engine(3) MetaSoundToolset(3) AIModuleToolset(2) BlueprintToolsets(2)
+Next page: offset=30. Use filter to narrow the list instead of paging through it.
+```
+
+With descriptions on, each first-page entry is clipped to 160 characters, e.g.:
+
+```
+- SequencerScripting.MovieSceneSequenceExtensions: Reads and edits sequence tracks, bindings, root
+  folders, frame rates and playback bounds. Playback frames use the sequence display rate with an
+  inclusive start…
+```
+
+`ue_describe_toolsets`:
+
+```
+Engine.LogSubsystem (4)
+- SetVerbosity [write]: Sets the verbosity level for a log category.
+- GetVerbosity [read]: Returns the current verbosity level for a log category.
+- GetLogEntries [read]: Returns log entries from a log file. Reads the current session's log file by default, but can read other log files such as crash logs.
+- GetLogCategories [read]: Returns a sorted list of log categories.
+Names and access modes only. Call ue_describe_tools with a fully qualified name (Toolset.Tool) for the complete input and output schema.
+```
+
+`ue_describe_tools` for `Engine.LogSubsystem.GetLogEntries` (abridged to the fields the acceptance
+list names; the real payload also carries every `description`):
+
+```json
+{
+  "name": "Engine.LogSubsystem.GetLogEntries",
+  "accessMode": "read",
+  "annotations": { "accessMode": "read", "readOnlyHint": true },
+  "inputSchema": { "properties": {
+      "logCategory":      { "type": "string",  "default": "" },
+      "pattern":          { "type": "string",  "default": "" },
+      "maxEntries":       { "type": "integer", "default": 1000 },
+      "logFilePath":      { "type": "string",  "default": "" },
+      "maxCharsPerEntry": { "type": "integer", "default": 2000 } } },
+  "outputSchema": { "properties": { "returnValue": { "type": "array", "items": { "type": "string" } } },
+                    "required": ["returnValue"] }
+}
+```
+
+`ue_call` with `{ toolset_name: "Engine.LogSubsystem", tool_name: "GetLogEntries", arguments: {
+logCategory: "LogModelContextProtocol", maxEntries: 2 } }`:
+
+```
+GetLogEntries succeeded
+{"returnValue":["[2026.12.13-14.20.34:925][374]LogModelContextProtocol: Running tool: 'describe_toolsets'","[2026.12.13-14.20.36:257][378]LogModelContextProtocol: Running tool: 'describe_tools'"]}
+```
+
+Those two lines are this session's own `describe_*` calls, read back out of the editor log — the
+whole chain (DSH tool → HTTP → in-editor MCP router → ToolsetRegistry → `Engine.LogSubsystem`) is
+visible in the payload.
+
+Regression checks:
+
+```
+> ue_call { tool_name: "NoSuchTool" }
+NoSuchTool returned an editor error
+Tool 'NoSuchTool' not found
+
+> ue_describe_toolsets { toolset_names: [] }
+Error: toolset_names must contain at least 1 name(s); nothing was sent to the editor
+```
+
+### 11.4 Session expiry, measured against the engine
+
+An expired session is now a 5.9-specific shape, so it was provoked rather than assumed. The plugin's
+live session was terminated on the engine side, then the next `ue_status` was observed:
+
+```
+# DELETE /mcp with the session id the plugin had just reported
+terminated plugin session -> DELETE status=202
+reusing the dead session -> HTTP 404, body length 0
+```
+
+The next `ue_status` call (no `refresh`, no restart) came back `connected: true` with a **new**
+session id, `3c858be94fe1a836547828b295f6e5d6` instead of the terminated
+`878485e94af76015e54c2f820b05d4b9`, and `live.toolsetCount 120` — i.e. the client saw the empty-body
+404, classified it `session_expired`, re-handshook and replayed the call.
+
+### 11.5 What broke while upgrading, and what changed because of it
+
+1. **`src/tools.ts` was committed with nine invalid UTF-8 sequences.** Every em dash had become
+   `e2 80 3f` (and one arrow `e2 86 3f`), so the file was not valid UTF-8 and strict readers refused
+   it. Repaired byte-exactly (`e2 80 94`, `e2 86 92`); the one lost space after each dash is
+   normalised in the text that was rewritten anyway.
+2. **`ue_call` could not reach the engine's tool-level "not found" path.** With tool search on, the
+   only addressable top-level names are the four meta-tools: calling another name directly answers
+   HTTP 400 `-32602 "Unknown tool: X"`, not the tool-level `Tool 'X' not found`. `ue_call` now calls
+   directly, and on exactly that `Unknown tool:` error retries through the engine's `call_tool`
+   dispatcher, which answers as a tool-level error. Measured both ways:
+
+   ```
+   direct tools/call NoSuchTool         -> HTTP 400, {"code":-32602,"message":"Unknown tool: NoSuchTool"}
+   call_tool { tool_name: "NoSuchTool" } -> HTTP 200, isError true, "Tool 'NoSuchTool' not found"
+   ```
+
+3. **A pinned `endpoint` was documented as "no discovery" but fell through to other candidates.**
+   Found by the negative test: pointing `endpoint` at a dead port still connected to port 8000, i.e.
+   the bridge could attach to a *different* editor than the pinned one. An explicit `endpoint` now
+   yields exactly one candidate (project/ini inspection still runs).
+4. **`ue_status` reported the session captured at connect time.** After the automatic re-handshake in
+   §11.4 it kept showing the dead session id. It now reads the client's live session, so the reported
+   id is the one the engine currently knows.
+5. **Discovery attributed the 5.8 per-user ini to a 5.9 editor.** `%LOCALAPPDATA%\UnrealEngine` holds
+   both `5.8` and `5.9`; the first directory won. All versions are now collected, newest first, and
+   `ue_status` picks the one matching `_meta.engineVersion`.
+6. **A suggestion was derived from an unrelated project's stale log.** The list included "the newest
+   editor log does not show ModelContextProtocol mounting" for a project that had simply not been
+   opened recently. That rule is gone; `editorLog.pluginMounted` still reports the fact, but only
+   explicit ini/`.uproject` values and live observations produce suggestions.
+
+### 11.6 Verification limits for this round
+
+- **A real editor restart was not performed.** The editor belonged to the user's live session, so
+  instead of killing it the session was invalidated server-side with `DELETE /mcp`, which produces
+  the same 404-empty-body state a restart does (§11.4). A restart that also moves the port relies on
+  the re-discovery path (`ECONNREFUSED` / `endpoint_stale` → `EditorBridge.call` retry), which was
+  exercised in the 5.8 round (§8.4).
+- **`editor_blocked` was not observed live.** No slow task or modal dialog was triggered on purpose.
+  The classification is written against the engine's own strings
+  (`ModelContextProtocolServer.cpp`: `data.reason = slowTaskInProgress | modalDialogOpen`, and the
+  tool-level text `Not run: the Unreal Editor is …`), and the 5.9 probe confirmed the JSON-RPC error
+  frame that would carry `data`, but an actual blocked call was not reproduced here.
+- **Non-text content blocks were not observed.** No tool in this install returned an image or audio
+  block, so `contentBlocks` / `contentNote` are unexercised against a live payload.
+- **`resources/*`, `tasks/*` and `progressToken` streaming are out of scope** and untouched. A probe
+  confirmed `resources/list` answers with one resource (`unreal://editor/selection/actors`); nothing
+  in the plugin uses it.
+- Only **one** editor binary was exercised (`UnrealEditor.exe`); `UnrealEditor-Cmd.exe` must not be
+  used with a project, for the same reason as in §9.

@@ -1,26 +1,32 @@
 /**
- * ue-endpoint.ts — discover the HTTP base address of a running UE 5.8 editor's MCP server.
+ * ue-endpoint.ts — discover the HTTP base address of a running UE 5.9 editor's MCP server.
  *
  * Why discovery is required (evidence, not assumption):
  *   - `GetServerPortNumber()` (ModelContextProtocolSettings.cpp) reads
  *     `-ModelContextProtocolPort=` first, then `UModelContextProtocolSettings::ServerPortNumber`
  *     (default 8000) from `EditorPerProjectUserSettings`. The port therefore moves per project
  *     and per command line, so no single hardcoded port is correct.
- *   - `ShouldAutoStartServer()` returns false unless `-ModelContextProtocolStartServer` is on the
- *     command line or `bAutoStartServer` is set, so "endpoint reachable" and "MCP enabled" are
- *     two separate facts that must be reported separately.
+ *   - 5.9 turns the stack on by default: `ModelContextProtocol.uplugin` and
+ *     `AllToolsets.uplugin` both declare `"EnabledByDefault": true`, and
+ *     `Engine/Config/BaseEditorPerProjectUserSettings.ini` ships
+ *     `[/Script/ModelContextProtocol.ModelContextProtocolSettings] bAutoStartServer=True`. So an
+ *     editor with no MCP settings at all still serves port 8000; `bAutoStartServer=False` in the
+ *     project or user ini is the only value that proves the server was deliberately turned off.
+ *   - The settings section moved from `[/Script/ModelContextProtocolEngine.ModelContextProtocolSettings]`
+ *     to `[/Script/ModelContextProtocol.ModelContextProtocolSettings]`. `Engine/Config/ConfigRedirects.ini`
+ *     still redirects the old name, so both are read here, new name first.
  *
  * Discovery order (first reachable candidate wins):
  *   1. explicit config (`endpoint`, or `host`/`port`/`path`)
  *   2. `DSH_UE5_ENDPOINT` / `UE5_MCP_ENDPOINT` environment override
  *   3. the project's own `Saved/Logs/*.log`, which contains
- *      "Starting MCP server on port N" — the only source that proves what the *running* editor
- *      actually bound, including a command-line override
+ *      "Starting MCP server on port N at URL path '/mcp'" — the only source that proves what the
+ *      *running* editor actually bound, including the port and path from a command-line override
  *   4. the project's `Saved/Config/<Platform>Editor/EditorPerProjectUserSettings.ini`
  *   5. the per-user engine config (`%LOCALAPPDATA%\UnrealEngine\<Major.Minor>\Saved\Config\...`)
  *   6. the engine default port 8000
  *
- * There is no beacon file in UE 5.8's MCP stack (the only file it writes is
+ * There is no beacon file in UE 5.9's MCP stack (the only file it writes is
  * `Saved/ModelContextProtocol/ToolHashMapping.json`, from a commandlet, and client config files
  * such as `.mcp.json` written on demand). The editor log is the reliable local evidence, and the
  * INI plus config override cover the case where the log has been rotated.
@@ -31,20 +37,53 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { UeBridgeError, UeMcpClient,                 } from './mcp-client.js'
 
-/** Plugins UE 5.8 needs before the MCP endpoint can serve anything useful. */
-export const REQUIRED_PLUGINS = ['ModelContextProtocol', 'ToolsetRegistry', 'MCPClientToolset', 'PythonScriptPlugin']         
+/**
+ * The one plugin 5.9 actually needs: it owns the HTTP endpoint and depends on `ToolsetRegistry`
+ * (whose own dependencies pull in `PythonScriptPlugin`, `EditorScriptingUtilities`, `FileSandbox`
+ * and `DataValidation`). Both carry `"EnabledByDefault": true` or are force-enabled by that
+ * dependency edge, so no `.uproject` entry is required.
+ */
+export const REQUIRED_PLUGINS = ['ModelContextProtocol']         
 
 /**
  * Toolset plugins that turn the generic endpoint into an editor-driving agent.
  * They are reported separately because the endpoint still answers without them; it just exposes
- * no editor tools (`tools/list` returns only the three tool-search meta-tools).
+ * no editor tools (`tools/list` returns only the four tool-search meta-tools). `AllToolsets` is on
+ * by default in 5.9 and lists `EditorToolset` among its dependencies, so this is a "did someone
+ * turn it off" check, not an installation step.
  */
 export const RECOMMENDED_PLUGINS = ['EditorToolset']         
+
+/**
+ * MCP settings sections, in the order they are read. The 5.9 name wins; the 5.8 name is still
+ * honoured because `ConfigRedirects.ini` maps it and a user ini may not have been rewritten yet.
+ */
+export const MCP_SETTINGS_SECTIONS = [
+  '/Script/ModelContextProtocol.ModelContextProtocolSettings',
+  '/Script/ModelContextProtocolEngine.ModelContextProtocolSettings',
+]         
 
 /** Engine-side default, used only as the last-resort candidate. */
 export const ENGINE_DEFAULT_PORT = 8000
 /** Engine-side default URL path (`DefaultServerUrlPath`). */
 export const ENGINE_DEFAULT_PATH = '/mcp'
+
+/** The MCP settings that steer the server, as written in any of the three ini layers. */
+                              
+               
+                                                     
+                  
+                                           
+                                                        
+                                                                           
+                        
+                     
+               
+                  
+                            
+                                 
+                           
+ 
 
 /** One HTTP base address to probe. */
                              
@@ -84,20 +123,26 @@ export const ENGINE_DEFAULT_PATH = '/mcp'
                                                                                              
      
                        
-                                                                                           
-           
-                 
-                       
-                 
-                    
-   
-                                                                     
+                                                                                                
+                     
+                                                                    
         
                  
                         
                  
+                                                                          
+                    
                                                                 
                            
+       
+                                                                               
+                                                                                                    
+                                                                              
+       
+                                           
+                          
+                         
+                         
    
  
 
@@ -105,6 +150,12 @@ export const ENGINE_DEFAULT_PATH = '/mcp'
                                   
                           
                            
+     
+                                                                                    
+                                                                                              
+                                                             
+     
+                         
                  
  
 
@@ -187,6 +238,55 @@ export function parseIniSection(text        , section        )                  
     values.set(key, line.slice(eq + 1).trim())
   }
   return values
+}
+
+/** Read one boolean ini value (`True`/`False`, any case); undefined when absent or unrecognised. */
+function readIniBoolean(values                     , key        )                      {
+  const raw = values.get(key)
+  if (raw === undefined) return undefined
+  if (/^true$/i.test(raw)) return true
+  if (/^false$/i.test(raw)) return false
+  return undefined
+}
+
+/**
+ * Fill `target` from the first MCP settings section present in `text`.
+ * Returns false when the file carries neither section, so the caller can try the next layer.
+ */
+export function applyMcpSettings(target             , text        )          {
+  for (const section of MCP_SETTINGS_SECTIONS) {
+    const values = parseIniSection(text, section)
+    if (values.size === 0) continue
+    target.section = section
+    const autoStart = readIniBoolean(values, 'bautostartserver')
+    if (autoStart !== undefined) target.autoStart = autoStart
+    const port = values.get('serverportnumber')
+    if (port !== undefined && /^\d+$/.test(port)) target.port = Number(port)
+    const urlPath = values.get('serverurlpath')
+    if (urlPath !== undefined && urlPath.length > 0) target.urlPath = urlPath
+    const toolSearch = readIniBoolean(values, 'benabletoolsearch')
+    if (toolSearch !== undefined) target.enableToolSearch = toolSearch
+    const maximumVersion = values.get('maximumprotocolversion')
+    if (maximumVersion !== undefined && maximumVersion.length > 0) target.maximumProtocolVersion = maximumVersion
+    const dumpMedia = readIniBoolean(values, 'bdumpmediatodisk')
+    if (dumpMedia !== undefined) target.dumpMediaToDisk = dumpMedia
+    return true
+  }
+  return false
+}
+
+/**
+ * Read the engine's own defaults. 5.9 ships `bAutoStartServer=True` there, which is why "no
+ * project ini" no longer means "the server does not start"; only an explicit `False` in a
+ * higher-priority ini does. Called after a connection, when `_meta.engineDirectory` is known, so
+ * the report never guesses a path.
+ */
+export async function readEngineDefaults(engineDirectory        )                                   {
+  const file = join(engineDirectory, 'Config', 'BaseEditorPerProjectUserSettings.ini')
+  const text = await readTextFile(file)
+  if (text === undefined) return undefined
+  const settings              = { file, source: 'engine-default' }
+  return applyMcpSettings(settings, text) ? settings : undefined
 }
 
 /** Resolve a configured project path (directory or `.uproject`) into its project directory. */
@@ -292,15 +392,9 @@ async function inspectProject(projectDir        )                         {
     const iniPath = join(projectDir, 'Saved', 'Config', platformDir, 'EditorPerProjectUserSettings.ini')
     const text = await readTextFile(iniPath)
     if (text === undefined) continue
-    const section = parseIniSection(text, '/Script/ModelContextProtocolEngine.ModelContextProtocolSettings')
-    if (section.size === 0) continue
-    report.config.file = iniPath
-    const autoStart = section.get('bautostartserver')
-    if (autoStart !== undefined) report.config.autoStart = /^true$/i.test(autoStart)
-    const port = section.get('serverportnumber')
-    if (port !== undefined && /^\d+$/.test(port)) report.config.port = Number(port)
-    const urlPath = section.get('serverurlpath')
-    if (urlPath !== undefined && urlPath.length > 0) report.config.urlPath = urlPath
+    const config              = { file: iniPath, source: 'project-ini' }
+    if (!applyMcpSettings(config, text)) continue
+    report.config = config
     break
   }
 
@@ -320,18 +414,51 @@ async function inspectProject(projectDir        )                         {
     if (tail !== undefined) {
       // ModelContextProtocolServer.cpp logs this sentence from StartServer() every time the server
       // (re)starts, so the LAST occurrence is the port currently bound — an earlier one is a
-      // previous run or a restart on a different port.
-      const starts = [...tail.matchAll(/Starting MCP server on port (\d+)/gi)]
+      // previous run or a restart on a different port. 5.9 also logs the bound URL path, which is
+      // the only local evidence for a `-ModelContextProtocolPath=` style override.
+      const starts = [...tail.matchAll(/Starting MCP server on port (\d+)(?: at URL path '([^']*)')?/gi)]
       const last = starts[starts.length - 1]
       if (last !== undefined) {
         report.log.port = Number(last[1])
         report.log.mcpPortLine = last[0]
+        const loggedPath = last[2]
+        if (loggedPath !== undefined && loggedPath.startsWith('/')) report.log.urlPath = loggedPath
+      }
+      // The registry logs one line per toolset that finishes registering, so the count climbs
+      // (…110, 111, … 120); the LAST line is the final inventory. Which line appears also tells the
+      // configured tool-search mode without trusting the ini.
+      const searchLines = [
+        ...[...tail.matchAll(/Tool search enabled: registered (\d+) meta-tools \((\d+) toolsets discoverable via list_toolsets\)/gi)]
+          .map((match) => ({ index: match.index ?? 0, mode: 'enabled'         , metaToolCount: Number(match[1]), toolsetCount: Number(match[2]), adapterCount: undefined })),
+        ...[...tail.matchAll(/Tool search disabled: registered (\d+) ToolsetRegistry tool adapters/gi)]
+          .map((match) => ({ index: match.index ?? 0, mode: 'disabled'         , metaToolCount: undefined, toolsetCount: undefined, adapterCount: Number(match[1]) })),
+      ].sort((a, b) => a.index - b.index)
+      const lastSearch = searchLines[searchLines.length - 1]
+      if (lastSearch !== undefined) {
+        report.log.toolSearchMode = lastSearch.mode
+        if (lastSearch.metaToolCount !== undefined) report.log.metaToolCount = lastSearch.metaToolCount
+        if (lastSearch.toolsetCount !== undefined) report.log.toolsetCount = lastSearch.toolsetCount
+        if (lastSearch.adapterCount !== undefined) report.log.adapterCount = lastSearch.adapterCount
       }
       report.log.pluginMounted = /Mounting Engine plugin ModelContextProtocol/i.test(tail)
     }
   }
 
   return report
+}
+
+/**
+ * Inspect one project by the `.uproject` path the running editor reported in
+ * `initialize._meta`. Discovery can miss a project whose folder is outside the bounded scan
+ * (`defaultProjectRoots` intentionally stops early); the editor's own answer cannot be wrong, so
+ * this is the tie-breaker that keeps `ue_status` from claiming it knows nothing about a project it
+ * is literally connected to. Read-only, and undefined when the path is gone.
+ */
+export async function inspectProjectByUproject(uprojectPath        )                                     {
+  const absolute = resolve(uprojectPath)
+  const exists = await stat(absolute).then((info) => info.isFile(), () => false)
+  if (!exists) return undefined
+  return inspectProject(dirname(absolute))
 }
 
 /**
@@ -404,39 +531,60 @@ export async function discoverEndpoints(options                  )              
     projectDirs.add(dir)
     const report = await inspectProject(dir)
     projects.push(report)
+    const candidatePath = report.log.urlPath ?? report.config.urlPath ?? pathDefault
     if (report.log.port !== undefined) {
-      add(report.log.port, report.config.urlPath ?? pathDefault, 'editor-log', `${report.log.file}: "${report.log.mcpPortLine}"`)
+      add(report.log.port, candidatePath, 'editor-log', `${report.log.file}: "${report.log.mcpPortLine}"`)
     }
     if (report.config.port !== undefined) {
-      add(report.config.port, report.config.urlPath ?? pathDefault, 'project-ini', `${report.config.file}`)
+      add(report.config.port, candidatePath, 'project-ini', `${report.config.file}`)
     }
     if (report.config.autoStart === false) {
-      notes.push(`${report.uprojectPath ?? dir}: bAutoStartServer is false (or unset) — the MCP server does not start by itself; the editor needs -ModelContextProtocolStartServer or bAutoStartServer=True.`)
+      // Only an explicit False proves the server was turned off: 5.9's engine default is True, so
+      // an absent value is "not configured", not "disabled".
+      notes.push(
+        `${report.uprojectPath ?? dir}: bAutoStartServer=False is set in ${report.config.file ?? 'the project ini'}; the MCP server will not start by itself. Remove the False, or launch the editor with -ModelContextProtocolStartServer.`,
+      )
     }
   }
 
-  // Per-user engine config: the settings class is project-scoped, but a user may have edited the
-  // global copy; read it only for a port hint, never to override a project value.
+  // Per-user engine config. 5.9 keeps `ServerPortNumber` here by default (the value the editor
+  // writes when Project Settings changes it), and this layer applies to every project of that
+  // engine version — so it is reported as `userIni`, never attributed to one project.
   const localAppData = options.env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local')
   const engineRoot = join(localAppData, 'UnrealEngine')
   const engineVersions = await readdir(engineRoot).catch(() => []            )
-  for (const version of engineVersions) {
+  const userInis                = []
+  // Newest engine first: `ue_status` then matches the connected editor's own version, and the
+  // fallback (no version known) still reports the most recent install rather than an old one.
+  const sortedVersions = [...engineVersions].sort((a, b) => {
+    const left = a.split('.').map(Number)
+    const right = b.split('.').map(Number)
+    return (right[0] ?? 0) - (left[0] ?? 0) || (right[1] ?? 0) - (left[1] ?? 0) || a.localeCompare(b)
+  })
+  for (const version of sortedVersions) {
     for (const platformDir of ['WindowsEditor', 'Windows']) {
       const iniPath = join(engineRoot, version, 'Saved', 'Config', platformDir, 'EditorPerProjectUserSettings.ini')
       const text = await readTextFile(iniPath)
       if (text === undefined) continue
-      const section = parseIniSection(text, '/Script/ModelContextProtocolEngine.ModelContextProtocolSettings')
-      const port = section.get('serverportnumber')
-      if (port !== undefined && /^\d+$/.test(port)) {
-        add(Number(port), section.get('serverurlpath') ?? pathDefault, 'user-ini', iniPath)
-      }
+      const settings              = { file: iniPath, source: 'user-ini', engineVersion: version }
+      if (!applyMcpSettings(settings, text)) continue
+      userInis.push(settings)
+      if (settings.port !== undefined) add(settings.port, settings.urlPath ?? pathDefault, 'user-ini', iniPath)
+      break
     }
   }
 
   for (const port of options.extraPorts) add(port, pathDefault, 'config.ports', 'plugin config `ports`')
-  add(ENGINE_DEFAULT_PORT, pathDefault, 'engine-default', 'UE 5.8 DefaultServerPort')
+  add(ENGINE_DEFAULT_PORT, pathDefault, 'engine-default', 'UE 5.9 DefaultServerPort')
 
-  return { candidates, projects, notes }
+  // An explicit `endpoint` is a promise, not a hint: probe that URL and nothing else. Falling
+  // through to a discovered port would let the bridge attach to a *different* editor than the one
+  // the user pinned — which is exactly the misattribution this project already had to fix once.
+  // Project and ini inspection still runs, so the report still describes the pinned project.
+  const pinned = candidates.find((candidate) => candidate.source === 'config.endpoint')
+  if (pinned !== undefined) return { candidates: [pinned], projects, userInis, notes }
+
+  return { candidates, projects, userInis, notes }
 }
 
 /** Options for a full connect (discovery + probe). */
@@ -509,12 +657,19 @@ export async function connectToEditor(options                )                  
   }
 
   const mounted = report.projects.some((project) => project.log.pluginMounted === true)
-  const autoStartOff = report.projects.some((project) => project.config.autoStart !== true)
-  const hint = mounted
-    ? 'The editor log shows the MCP plugin mounted but no port answered: the server was never started. Restart the editor with -ModelContextProtocolStartServer, or set bAutoStartServer=True in Saved/Config/WindowsEditor/EditorPerProjectUserSettings.ini under [/Script/ModelContextProtocolEngine.ModelContextProtocolSettings].'
-    : autoStartOff
-      ? 'Start the UE 5.8 editor, then enable the MCP server: -ModelContextProtocolStartServer on the command line, or bAutoStartServer=True in the project ini.'
-      : 'Start the UE 5.8 project that has the MCP plugins enabled, then retry.'
+  // Only an explicit False is evidence: 5.9's engine default is `bAutoStartServer=True`, and a
+  // project that says nothing inherits it.
+  const autoStartOff = report.projects.some((project) => project.config.autoStart === false)
+  // With a pinned endpoint the discovered project evidence belongs to some other editor, so blaming
+  // it would be a false claim; the pinned URL is the whole story.
+  const pinned = options.endpoint !== undefined && options.endpoint.length > 0
+  const hint = pinned
+    ? `The configured endpoint ${options.endpoint} did not answer. Start that editor, or remove \`endpoint\` from the plugin config so the bridge can discover the port instead.`
+    : mounted
+      ? 'The editor log shows the MCP module loading but no port answered: the server was never started. Restart the editor with -ModelContextProtocolStartServer, or set bAutoStartServer=True in Saved/Config/WindowsEditor/EditorPerProjectUserSettings.ini under [/Script/ModelContextProtocol.ModelContextProtocolSettings].'
+      : autoStartOff
+        ? 'A project ini sets bAutoStartServer=False, so the UE 5.9 editor never starts its MCP server. Remove that line, or launch the editor with -ModelContextProtocolStartServer.'
+        : 'Start the UE 5.9 project, then retry. 5.9 enables ModelContextProtocol and AllToolsets by default and auto-starts the server on port 8000, so a project with no MCP settings still serves an endpoint.'
 
   throw new UeBridgeError('editor_not_running', 'No running UE editor MCP endpoint answered the initialize handshake', {
     detail: details,
