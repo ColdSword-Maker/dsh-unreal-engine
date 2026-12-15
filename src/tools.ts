@@ -38,7 +38,7 @@ import type { JsonValue, McpTool, UeInstanceMeta } from './mcp-client.js'
 import { blockedToolReason, readInstanceMeta } from './mcp-client.js'
 
 /** Reported in `ue_status` so a stale module generation is distinguishable from a fresh one. */
-export const PLUGIN_VERSION = '0.2.0'
+export const PLUGIN_VERSION = '0.3.0'
 
 /** The execution context handed to a tool body. */
 export interface ToolRunContext {

@@ -9,6 +9,9 @@
 #     config:
 #       endpoint: http://127.0.0.1:8000/mcp
 #
+# The port can also be set from the composer button (or `/ue-port <n>`): that value is stored in
+# $DSH_HOME/profiles/<profile>/dsh-unreal-engine.settings.json and outranks `port`/`endpoint` here.
+#
 - insert:
     - id: ue5
       name: '@local/dsh-unreal-engine'

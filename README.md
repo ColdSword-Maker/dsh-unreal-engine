@@ -4,9 +4,11 @@
 
 本插件是纯客户端。它不修改、不重编译引擎，也不包含 C++ 插件或 Python 代码——UE 5.9 自带的 MCP 服务器本来就跑在编辑器进程里、对外提供 HTTP 端点，插件只负责把 DSH 的工具调用翻译成对该端点的请求。
 
+除此之外，插件在 Web / Desktop 对话框区域（消息输入框下方）放了一个 **“UE MCP”按钮**：点开后是一张状态卡片，可以查看连接状态/端口/服务/工具数，也可以“验证连接”或“设置端口”，详见 [§6 的对话框按钮](#对话框按钮ue-mcp-状态卡片)。
+
 > **依赖实验性功能。** 本插件依赖 UE 5.9 的 `ModelContextProtocol`（实验性插件）栈。引擎小版本之间，元工具名称、工具集清单、工具 schema 都可能变化——5.8 → 5.9 就删掉了 `describe_toolset`，本插件只保证 **5.9**。
 >
-> 验证环境：Unreal Engine 5.9.0（CL 61469031），DeepSeek Harness 0.2.1-rc.3（Cordis 4.0.5）。适配的插件契约与协议版本见 [§2](#2-适配的-deepseek-harness-版本与插件契约)。
+> 验证环境：Unreal Engine 5.9.0（CL 61469031），DeepSeek Harness 0.3.0-rc.2（Cordis 4.2）。适配的插件契约与协议版本见 [§2](#2-适配的-deepseek-harness-版本与插件契约)。
 
 ---
 
@@ -23,17 +25,20 @@ DSH Agent ──► ue_* 工具 ──► HTTP（JSON-RPC 2.0）──► UE 编
 
 ## 2. 适配的 DeepSeek Harness 版本与插件契约
 
-本插件按 **DeepSeek Harness 0.2.1-rc.3**（Desktop 宿主 `@deepseek-ai/dsh-desktop`，同版本）的插件契约编写，运行在 **Cordis 4.0.5** 插件运行时之上。宿主走 nightly 通道、升级较快，所以下面把实际依赖的每一项契约列清楚；这些契约若变动，插件需要跟进。
+本插件按 **DeepSeek Harness 0.3.0-rc.2** 的插件契约编写，运行在 **Cordis 4.2** 插件运行时之上。宿主升级较快，所以下面把实际依赖的每一项契约列清楚；这些契约若变动，插件需要跟进。
 
 | 契约 | 本插件使用的形态 |
 | --- | --- |
 | 模块入口 | `export function apply(ctx, config)`，可另带 `export const name` / `export const inject` |
-| 服务依赖 | `inject = ['tools']`（必需）；`ctx.get('workingDirectory')`（可选，用于取会话工作目录作为发现起点） |
+| 版本声明 | `package.json` 的 `engines.dsh: "^0.3.0-rc.2"`；缺省表示不限制宿主版本，不匹配时 DSH 会跳过这个 bundle |
+| 服务依赖 | `inject = ['tools']`（必需）；`ctx.get('workingDirectory')`（发现起点）与 `ctx.get('commands')`（斜杠命令）均为可选 |
 | 工具注册 | `ctx.tools.register(ToolDefinition)`，返回该工具的卸载函数 |
 | 工具定义字段 | `name` / `description` / `parameters` / `output.schema` / `output.render` / `execute`，可选 `isConcurrencySafe`、`presentCall`、`output.presentationMeta` |
-| 生命周期 | `ctx.effect(() => disposer)`；工具注册与 `AbortController` 都放在 effect 内，卸载时清理注册、中止在途请求并 `DELETE` 掉编辑器侧的会话 |
+| 生命周期 | `ctx.effect(() => disposer)`；工具、斜杠命令、UI 槽位注册与 `AbortController` 都放在 effect 内，卸载时清理注册、中止在途请求并 `DELETE` 掉编辑器侧的会话 |
 | 参数与输出 schema | DSH 只接受受支持的 JSON Schema 子集：单个 `type`、`oneOf`、`properties`、`required`、布尔 `additionalProperties`、`items`、`enum`、`const`，外加 `description` / `title` / `default` / `examples` 注解；输出必须是 object 根 |
 | Bundle 契约 | `package.json` 的 `dsh.bundle.patch` 指向 `cordis.patch.yml`，后者以 `- insert:` 声明一行 `id` / `name` / `config` |
+| 浏览器端 | 同一个包导出 `./client`，并在 `dsh.client` 里声明 `platform: web` 与 `inject: ['@deepseek-ai/dsh-client-ui-conversation']`；`client.js` 经 `window.__ModuleLoader__.load` 注册 `conversation.composer.dock` 槽位，只从宿主模块表取 `react` |
+| 客户端到宿主 | 不新增 RPC：UI 用 `ctx.remote.commands.execute(sessionId, "/ue-verify", [])` 执行宿主注册的斜杠命令，并读回结果文本 |
 
 两点需要知道：
 
@@ -128,6 +133,17 @@ dsh plugin --profile <profile> add "<插件目录的绝对路径>"
 
 也可以用环境变量覆盖端点：`DSH_UE5_ENDPOINT` 或 `UE5_MCP_ENDPOINT`。
 
+### 端口来自哪里（UI 设置优先）
+
+端口有三个来源，优先级从高到低：
+
+1. **对话框按钮里“设置端口”保存的值**，存在插件自己的设置文件里：
+   `$DSH_HOME/profiles/<profile>/dsh-unreal-engine.settings.json`（内容形如 `{ "mcpPort": 8000 }`）
+2. 插件配置里的 `port`（或 `endpoint` 里的端口）
+3. 下文“端口是怎么找到的”里的自动发现（工程日志 / ini / 环境变量），最后落在引擎默认端口 `8000`
+
+第 1 层一旦存在，插件就只连接 `http://<host>:<端口><path>`（`host` / `path` 取配置，默认 `127.0.0.1` / `/mcp`），不再探测别的端口；在 UI 里改端口会立即清掉缓存连接，下一次工具调用或“验证连接”就用新端口，**不需要重启 DSH**。
+
 ### 端口是怎么找到的
 
 端口不是固定契约，插件按以下顺序依次探测，第一个能完成 MCP 握手的即为目标：
@@ -198,6 +214,36 @@ UE 5.9 默认 `bEnableToolSearch = true`，此时引擎只注册 `list_toolsets`
 
 `mcpConfig` 会说明配置来自哪一层：`source`（`project-ini` / `user-ini` / `engine-default`）、实际命中的 `section`，以及 `autoStart` 的有效值与 `autoStartSource`——工程没写时取引擎默认（5.9 是 `true`），拿不到就保持 `undefined`，不猜。
 
+### 对话框按钮：UE MCP 状态卡片
+
+插件启用后，Web / Desktop 的消息输入框下方会出现一个 **“UE MCP”** 入口按钮（与「Token 用量」等宿主指示器同一胶囊样式）。点击后在按钮上方弹出一张**单层浮层卡片**——视觉规范对齐 DSH 的「Token 用量」浮层：`--dsw-specific-menu` 背景、`--dsw-elevation-prominent` 细描边与阴影、`--dsw-radius-lg` 圆角、16px 内边距、12/18px 字号，`minmax(76px, auto) minmax(0, 1fr)` 的 Key-Value 两列网格（右列右对齐、等宽数字 `tabular-nums`）。
+
+卡片内容（只有 UE MCP 自己的状态，不含任何 Token 数据）：
+
+| 区域 | 内容 |
+| --- | --- |
+| 头部 | 16px 线性图标 + 标题「UE MCP」，右侧一个汇总词（已连接 / 未连接 / 验证中… / 未验证），下方 1px 分隔线 |
+| 信息区 | **连接状态**（状态圆点 + 连接正常 / 连接失败：<原因>）、**当前端口**、**服务**（`unreal-mcp`）、**协议**、**可用工具**（`4 个`） |
+| 操作区 | 底部右对齐的轻量文字按钮：**验证连接** / **设置端口**（默认无边框，hover/focus 才高亮） |
+
+交互：
+
+- 再次点击入口、点击卡片外部、或按 `Escape` 收起；卡片 portal 到页面 `body`，固定定位在入口上方 8px，不会挤动输入框。
+- 打开时若还没有成功结果（或上次失败）会自动做一次连接验证；已在连接状态时复用缓存，不重复发请求。**验证连接** 随时重新验证。
+- **设置端口**：把「当前端口」一格直接换成内联数字输入（默认当前端口，未设过为 8000），底部按钮换成「确定 / 取消」；确认后写入设置文件，并自动用新端口重新验证。卡片尺寸在验证期间保持不变，只更新状态行与按钮文字（只有输入非法或命令调用失败时才会多出一行错误提示）。
+- 验证不是 TCP 探测：对当前生效的端口做一次**真实的 MCP 握手**（`initialize` + `notifications/initialized`）并取 `tools/list`；失败原因区分端口不可达、协议握手失败、认证失败（HTTP 401/403）、握手超时、工具列表为空，完整传输详情放在状态值的 tooltip 里。
+
+按钮只是宿主操作的入口，逻辑只有一份：它调用宿主注册的两条斜杠命令，手打同样可用：
+
+```
+/ue-verify            验证当前端口上的 UE MCP 连接（--json 返回结构化结果）
+/ue-port              显示当前端口与来源
+/ue-port 8765         把端口设为 8765（写入设置文件并立即生效）
+/ue-port reset        清除 UI 设置，回落到配置 / 发现 / 默认值
+```
+
+浏览器端不直接访问 UE 端点：它通过 `ctx.remote.commands.execute()` 执行 `/ue-verify --json`、`/ue-port <n> --json` 并解析结果（文字输出仍保留给手打的命令）；HTTP 请求与设置文件都由宿主的 `dist/` 模块完成。因为走的是命令通道，每次打开（需要验证时）或点「验证连接」/「确定」，会话日志里会多出一条命令记录（`command/run` / `command/done`，不进入模型消息）。
+
 ---
 
 ## 7. 错误处理
@@ -250,16 +296,19 @@ node scripts/verify-ue.mjs --endpoint http://127.0.0.1:8000/mcp
 - **协议固定 `2025-11-25`**。5.9 的 `2026-07-28` 只用于请求元数据，不用于 `initialize`，插件不做协商切换。
 - **媒体不内联**。图片/音频块只给元信息；需要文件本身时，请在编辑器侧开启 `bDumpMediaToDisk`，文件会写到工程的 `Saved/ModelContextProtocol`。
 - **镜像只是便利功能**。镜像工具要等一次成功的 `ue_list_tools` 后才出现；`ue_call` 始终是权威入口。
+- **对话框按钮只在 Web / Desktop 出现**。它依赖客户端槽位与 `commands` 服务；无界面的 profile（如 `headless`）里按钮不存在，`/ue-verify` 与 `/ue-port` 也不可用，但六个 `ue_*` 工具照常工作。
+- **UI 设置的端口是设备本地的**。设置文件放在当前 profile 目录下，不随 profile 的 `cordis.patch.yml` 同步；换一台机器或换 profile 需要重新设置。
 
 ---
 
 ## 10. 仓库结构
 
 ```
-package.json        # dsh.bundle 声明、构建与自检脚本，零运行时依赖
+package.json        # dsh.bundle / dsh.client 声明、engines.dsh、构建与自检脚本，零运行时依赖
 cordis.patch.yml    # 插入 ue5 这一行并给出带注释的配置
-src/                # TypeScript 源码（index / ue-endpoint / mcp-client / tools）
+src/                # TypeScript 源码（index / ue-endpoint / mcp-client / tools / probe / commands / settings）
 dist/               # 已构建的 ESM 产物，随仓库提交，clone 后无需构建即可安装
+client.js           # 浏览器端：对话框按钮、连接验证/端口设置面板（纯 JS，无 JSX）
 scripts/build.mjs   # src → dist（Node 内建类型擦除），并强制零裸依赖
 scripts/verify-ue.mjs
 docs/verification.md

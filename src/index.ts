@@ -16,10 +16,12 @@
  *     not leave a dead session behind in the editor.
  */
 
-import { connectToEditor, discoverEndpoints, type ConnectedEditor, type DiscoveryReport } from './ue-endpoint.js'
+import { connectToEditor, discoverEndpoints, ENGINE_DEFAULT_PORT, type ConnectedEditor, type DiscoveryReport, type DiscoveryOptions } from './ue-endpoint.js'
 import { UeBridgeError } from './mcp-client.js'
 import type { McpTool } from './mcp-client.js'
 import { createToolDefinitions, DEFAULT_MAX_RESULT_CHARS, defineTool, META_TOOL_NAMES, PLUGIN_VERSION, type ToolDefinition, type UeBridge } from './tools.js'
+import { createCommandDefinitions, type PortTarget } from './commands.js'
+import { loadSettings, saveSettings } from './settings.js'
 
 /** Plugin name used in Loader diagnostics. */
 export const name = 'ue5'
@@ -137,6 +139,11 @@ class EditorBridge implements UeBridge {
   private readonly aborter = new AbortController()
   private cached?: ConnectedEditor
   private pending?: Promise<ConnectedEditor>
+  /**
+   * Port chosen through the composer button, persisted in the plugin settings file. Read at
+   * activation and after every UI write; outranks the row's `port` config and the default 8000.
+   */
+  private uiPort?: number
   /** Set by `apply` so a `tools/list` response can refresh the optional mirror. */
   onToolsListed?: (tools: McpTool[]) => void
 
@@ -144,6 +151,87 @@ class EditorBridge implements UeBridge {
     this.config = config
     this.logger = logger
     this.rootsFor = rootsFor
+    this.uiPort = loadSettings().mcpPort
+  }
+
+  /**
+   * The URL for one explicit port. When the config pins a full `endpoint`, its host and path are
+   * kept and only the port changes, so a custom path or LAN host survives the UI override.
+   */
+  private endpointForPort(port: number): string {
+    let host = this.config.host ?? '127.0.0.1'
+    let path = this.config.path ?? '/mcp'
+    if (this.config.endpoint !== undefined) {
+      try {
+        const parsed = new URL(this.config.endpoint)
+        host = parsed.hostname
+        path = parsed.pathname
+      } catch {
+        // An unparsable endpoint was rejected by resolveConfig; fall back to host/path.
+      }
+    }
+    return `http://${host}:${port}${path}`
+  }
+
+  /**
+   * The options the next discovery or connection uses.
+   *
+   * Precedence (README §5): UI port > `port`/`endpoint` config > environment/discovery > 8000.
+   * A UI port pins the endpoint for the same reason `endpoint` does: the bridge must reach the
+   * port the user picked, not the first editor that happens to answer.
+   */
+  private discoveryOptions(agent?: unknown): DiscoveryOptions {
+    const common = {
+      projectPaths: this.config.projectPaths,
+      extraPorts: this.config.ports,
+      searchRoots: this.rootsFor(agent),
+      env: process.env,
+    }
+    if (this.uiPort !== undefined) {
+      return {
+        ...common,
+        endpoint: this.endpointForPort(this.uiPort),
+        endpointSource: 'ui-port',
+      }
+    }
+    return {
+      ...common,
+      ...(this.config.endpoint === undefined ? {} : { endpoint: this.config.endpoint }),
+      ...(this.config.host === undefined ? {} : { host: this.config.host }),
+      ...(this.config.port === undefined ? {} : { port: this.config.port }),
+      ...(this.config.path === undefined ? {} : { path: this.config.path }),
+    }
+  }
+
+  /** The endpoint the next connection attempt would use, and where its port came from. */
+  target(): PortTarget {
+    if (this.uiPort !== undefined) {
+      return { url: this.endpointForPort(this.uiPort), port: this.uiPort, source: 'ui' }
+    }
+    if (this.config.endpoint !== undefined) {
+      try {
+        const parsed = new URL(this.config.endpoint)
+        const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port)
+        return { url: this.config.endpoint, port, source: 'config' }
+      } catch {
+        // Fall through to the host/port/default layers.
+      }
+    }
+    if (this.config.port !== undefined) {
+      return { url: this.endpointForPort(this.config.port), port: this.config.port, source: 'config' }
+    }
+    return { url: this.endpointForPort(ENGINE_DEFAULT_PORT), port: ENGINE_DEFAULT_PORT, source: 'default' }
+  }
+
+  /**
+   * Apply a port chosen in the UI: persist it, then drop the cached connection so the next call
+   * (tool or verification) uses the new port without a DSH restart.
+   */
+  async setPort(port: number | undefined): Promise<void> {
+    saveSettings(port === undefined ? {} : { mcpPort: port })
+    this.uiPort = port
+    this.invalidate()
+    this.logger.info?.(`ue5: UE MCP port set to ${port === undefined ? '(settings cleared)' : port}`)
   }
 
   /** Forget the connection so the next call re-discovers (used by `ue_status refresh`). */
@@ -164,16 +252,7 @@ class EditorBridge implements UeBridge {
 
   /** Filesystem-only discovery, safe to call with no editor running. */
   async discover(_signal: AbortSignal, agent?: unknown): Promise<DiscoveryReport> {
-    return discoverEndpoints({
-      endpoint: this.config.endpoint,
-      host: this.config.host,
-      port: this.config.port,
-      path: this.config.path,
-      projectPaths: this.config.projectPaths,
-      extraPorts: this.config.ports,
-      searchRoots: this.rootsFor(agent),
-      env: process.env,
-    })
+    return discoverEndpoints(this.discoveryOptions(agent))
   }
 
   /** Return the live editor connection, discovering it on first use. */
@@ -182,14 +261,7 @@ class EditorBridge implements UeBridge {
     if (this.pending !== undefined) return this.pending
     const merged = fuse(signal, this.aborter.signal)
     const attempt = connectToEditor({
-      endpoint: this.config.endpoint,
-      host: this.config.host,
-      port: this.config.port,
-      path: this.config.path,
-      projectPaths: this.config.projectPaths,
-      extraPorts: this.config.ports,
-      searchRoots: this.rootsFor(agent),
-      env: process.env,
+      ...this.discoveryOptions(agent),
       timeoutMs: this.config.requestTimeoutMs,
       signal: merged,
       clientName: 'dsh-unreal-engine',
@@ -419,6 +491,25 @@ export function apply(ctx: PluginContext, config?: unknown): void {
   })
   for (const definition of definitions) {
     ctx.effect(() => ctx.tools.register(definition))
+  }
+
+  // 3. The slash commands behind the composer panel's two options. `commands` is optional so a
+  // headless profile (no interactive command surface) still gets the tools; there the panel is
+  // unreachable anyway. Registration is one effect per command, like the tools.
+  const commands = ctx.get?.('commands') as { register(definition: unknown): () => void } | undefined
+  if (commands !== undefined) {
+    const commandHost = {
+      target: () => bridge.target(),
+      setPort: (port: number | undefined) => bridge.setPort(port),
+      // A verification is a single local round trip; cap it so an unresponsive editor does not
+      // leave the panel spinning for the full tool timeout.
+      timeoutMs: Math.min(resolved.requestTimeoutMs, 15_000),
+    }
+    const commandDefinitions = createCommandDefinitions(commandHost, { clientVersion: PLUGIN_VERSION })
+    for (const definition of commandDefinitions) {
+      ctx.effect(() => commands.register(definition))
+    }
+    logger.info?.(`ue5: registered ${commandDefinitions.length} commands (/ue-verify, /ue-port)`)
   }
 
   logger.info?.(`ue5: registered ${definitions.length} tools; endpoint discovery runs on first call`)

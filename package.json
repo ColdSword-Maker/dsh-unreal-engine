@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-unreal-engine",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Drive a running Unreal Engine 5.9 editor from DeepSeek Harness through the editor's built-in MCP server.",
   "type": "module",
@@ -10,12 +10,14 @@
       "types": "./src/index.ts",
       "default": "./dist/index.js"
     },
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "dist/**/*.js",
+    "client.js",
     "locale/*.json",
     "icon.svg",
     "cordis.patch.yml",
@@ -26,11 +28,17 @@
     "verify:ue": "node scripts/verify-ue.mjs"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.13",
+    "dsh": "^0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
     }
   },
   "keywords": [

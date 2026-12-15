@@ -172,6 +172,11 @@ export interface ProbeAttempt {
 export interface DiscoveryOptions {
   /** Explicit full URL, highest priority. */
   endpoint?: string
+  /**
+   * Source label for the `endpoint` candidate. Defaults to `config.endpoint`; the plugin passes
+   * `ui-port` when the endpoint was built from the port chosen in the composer panel.
+   */
+  endpointSource?: string
   /** Explicit host (default 127.0.0.1). */
   host?: string
   /** Explicit port, highest priority after `endpoint`. */
@@ -484,7 +489,16 @@ export async function discoverEndpoints(options: DiscoveryOptions): Promise<Disc
   if (options.endpoint !== undefined && options.endpoint.length > 0) {
     try {
       const parsed = new URL(options.endpoint)
-      add(Number(parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : parsed.port), parsed.pathname, 'config.endpoint', 'plugin config `endpoint`')
+      add(
+        Number(parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : parsed.port),
+        parsed.pathname,
+        options.endpointSource ?? 'config.endpoint',
+        options.endpointSource === 'ui-port'
+          ? 'plugin UI port setting'
+          : options.endpointSource === 'verification'
+            ? 'port currently configured for the plugin'
+            : 'plugin config `endpoint`',
+      )
     } catch {
       throw new UeBridgeError('bad_config', `config.endpoint is not a valid URL: ${options.endpoint}`, {
         hint: 'Use the full URL, for example http://127.0.0.1:8765/mcp.',
@@ -581,7 +595,7 @@ export async function discoverEndpoints(options: DiscoveryOptions): Promise<Disc
   // through to a discovered port would let the bridge attach to a *different* editor than the one
   // the user pinned — which is exactly the misattribution this project already had to fix once.
   // Project and ini inspection still runs, so the report still describes the pinned project.
-  const pinned = candidates.find((candidate) => candidate.source === 'config.endpoint')
+  const pinned = candidates.find((candidate) => candidate.source === (options.endpointSource ?? 'config.endpoint'))
   if (pinned !== undefined) return { candidates: [pinned], projects, userInis, notes }
 
   return { candidates, projects, userInis, notes }
@@ -664,7 +678,9 @@ export async function connectToEditor(options: ConnectOptions): Promise<Connecte
   // it would be a false claim; the pinned URL is the whole story.
   const pinned = options.endpoint !== undefined && options.endpoint.length > 0
   const hint = pinned
-    ? `The configured endpoint ${options.endpoint} did not answer. Start that editor, or remove \`endpoint\` from the plugin config so the bridge can discover the port instead.`
+    ? options.endpointSource === 'ui-port'
+      ? `The endpoint ${options.endpoint} built from the plugin panel's port did not answer. Start the editor, or set a different port from the panel / with /ue-port.`
+      : `The configured endpoint ${options.endpoint} did not answer. Start that editor, or remove \`endpoint\` from the plugin config so the bridge can discover the port instead.`
     : mounted
       ? 'The editor log shows the MCP module loading but no port answered: the server was never started. Restart the editor with -ModelContextProtocolStartServer, or set bAutoStartServer=True in Saved/Config/WindowsEditor/EditorPerProjectUserSettings.ini under [/Script/ModelContextProtocol.ModelContextProtocolSettings].'
       : autoStartOff

@@ -688,3 +688,336 @@ session id, `3c858be94fe1a836547828b295f6e5d6` instead of the terminated
   in the plugin uses it.
 - Only **one** editor binary was exercised (`UnrealEditor.exe`); `UnrealEditor-Cmd.exe` must not be
   used with a project, for the same reason as in §9.
+
+---
+
+## 12. DeepSeek Harness 0.3.0-rc.2 upgrade: composer panel and port setting (plugin 0.3.0)
+
+- Date: 2026-12-15 (Asia/Shanghai)
+- Host: **DeepSeek Harness 0.3.0-rc.2** (Cordis 4.2), Desktop profile `desktop`
+  (`C:\Users\Dojho\.dsh\profiles\desktop`)
+- Plugin: `@local/dsh-unreal-engine` **0.3.0**; `engines.dsh: ^0.3.0-rc.2`
+- Engine: Unreal Engine **5.9.0-61469031** (CL 61469031), editor PID 24816, project Test01, endpoint
+  `http://127.0.0.1:8000/mcp`
+
+### 12.1 Baseline check before the upgrade
+
+The plugin had been written against DSH 0.2.1-rc.3. Checked against the 0.3.0-rc.2 installation:
+
+| Question | Finding |
+|---|---|
+| Declared DSH range | **None.** `package.json` only had `engines.node`; no `engines.dsh` and no `@deepseek-ai/*` peer dependencies. A plugin without either declaration loads on any version, which is why 0.3.0-rc.2 loaded it before this round. |
+| Removed Session APIs | **Not used.** The plugin imports only `node:*` builtins and its own modules; it never touches `Session.create`, `Session.fromRestore`, `SessionStore.create/prepare/fork`, `ctx.sessions.create` or `ctx.agentloop.resume`. |
+| `agents:` config | **Absent** from `cordis.patch.yml`, `package.json` and the profile's `cordis.patch.yml` / `package.json`. |
+| old Office names | **Absent.** No `dsh-tool-office`, `office_render`/`office_convert`/`office_recalculate`. |
+| UE MCP connection | Own HTTP client (`src/mcp-client.ts`, JSON-RPC 2.0 over `fetch`). Port resolution was: `config.endpoint` (pinned) → env → `config.port` → editor log → project ini → user ini → engine default 8000. Not hardcoded beyond the 8000 fallback. |
+
+The upgrade guides consulted (in `docs/upgrade-guide/` of the installed `@deepseek-ai/dsh`):
+`v0.2.3-alpha.2/tool-registry-roots` (ctx.tools API), `v0.2.3-alpha.2/office-tools-renamed-document`,
+`v0.2.3-alpha.4/declarative-agent-config`, `v0.2.3-alpha.4/agent-creation-registry`,
+`v0.2.3-alpha.3/session-construction-data`, `v0.2.3-alpha.3/session-data-package`,
+`v0.2.3-alpha.3/session-store-package`, `v0.2.3-alpha.2/react-19-client-runtime`,
+`v0.2.3-alpha.2/theme-standard-prop`, `v0.2.3-alpha.2/tool-executor-root`-family changes.
+None of them changed a surface this plugin uses: `ctx.tools.register(tool)` still has the same
+signature, `ToolDefinition` still carries `output.render` / `presentCall` / `isConcurrencySafe` /
+`output.presentationMeta`, and `ctx.effect` / `ctx.get('workingDirectory')` still exist.
+
+Code changes for the upgrade:
+
+1. `package.json`: added `"engines": { "dsh": "^0.3.0-rc.2" }` (a matching declaration, using the
+   running version as the lower bound as the version guide requires), bumped the plugin to 0.3.0.
+2. Added the browser half (`client.js`, `dsh.client`, `./client` export) — see §12.2.
+3. Nothing else: no removed API was in use, and the config contained no `agents` field to delete.
+
+### 12.2 The composer button
+
+`client.js` (plain JavaScript, React from the host module table, no imports of Harness Client
+packages) registers one entry in the **`conversation.composer.dock`** slot — the ambient list
+directly under the message composer — with id `unreal-engine-connection`, order 5:
+
+```js
+ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+  name: 'conversation.composer.dock',
+  id: 'unreal-engine-connection',
+  order: 5,
+  locale: 'unrealEngine',
+}, UnrealEngineControl))
+```
+
+The entry renders a small “虚幻引擎 / Unreal Engine” pill. Clicking it opens an inline panel with
+two options:
+
+- **验证连接** — runs the Host command `/ue-verify` through
+  `ctx.remote.commands.execute(sessionId, line, [])` and shows the settled result text.
+- **设置端口** — reveals a numeric input (default: the port currently in effect, `8000` when none
+  was ever set) and an “确定” button that runs `/ue-port <n>`. It also reads the current port with
+  `/ue-port` (no argument) when the input opens.
+
+Live Client slot inspection after installation (with the browser connected to this Host):
+
+```
+"selected": {
+  "type": "slot", "name": "conversation.composer.dock", "kind": "list", "scope": "session",
+  "occupants": [
+    { "id": "activity", "order": 0, "active": true },
+    { "id": "usage", "order": 1, "active": true },
+    { "id": "unreal-engine-connection", "order": 5, "active": true }
+  ]
+}
+```
+
+`node --check client.js` passes; the browser module loaded and its slot entry is live (that is how
+the occupant above appears). No `slot entry crashed` diagnostic was reported.
+
+### 12.3 Host side: the two commands and the probe
+
+`src/commands.ts` registers two global slash commands when the profile has a `commands` service
+(optional — the plugin's tools must still register in a headless profile):
+
+| Command | Behaviour | Measured result (library-level test against the live editor) |
+|---|---|---|
+| `/ue-verify` | `probeUeMcpEndpoint(url)`: real `initialize` + `notifications/initialized` + `tools/list`; nothing cached | `连接正常：http://127.0.0.1:8000/mcp（unreal-mcp 5.9.0-61469031 · 协议 2025-11-25 · 4 个工具）` |
+| `/ue-port` | show / set / reset the UI port | `当前 UE MCP 端口：8000（来源：默认值 8000）`; `/ue-port 9000` → `端口已设置为 9000（来源：UI 设置），后续 UE MCP 连接将使用 http://127.0.0.1:9000/mcp`; `/ue-port abc` → `端口必须是 1-65535 的整数：abc`; `/ue-port reset` → `已清除 UI 端口设置，当前使用 8000（来源：默认值 8000）` |
+
+Failure classification in `src/probe.ts` (measured against a closed port):
+
+```
+{"ok":false,"url":"http://127.0.0.1:8123/mcp","failure":"unreachable",
+ "message":"端口不可达（该端口没有编辑器在监听）",
+ "detail":"http://127.0.0.1:8123/mcp [config.endpoint] editor_not_running: … (ECONNREFUSED)"}
+```
+
+Classes: `unreachable` (editor_not_running / endpoint_unreachable), `protocol` (JSON-RPC error,
+HTTP error other than 401/403, missing session id, endpoint_stale), `auth` (HTTP 401/403),
+`timeout`, `empty` (handshake ok but `tools/list` returned no tools), `cancelled`, `unknown`.
+
+### 12.4 Port setting: precedence and persistence
+
+`src/settings.ts` stores the UI port in `$DSH_HOME/profiles/<profile>/dsh-unreal-engine.settings.json`
+(`DSH_PROFILE_DIR` when present, else `DSH_HOME`/`DSH_PROFILE`, else `~/.dsh/profiles/desktop`).
+Precedence read at connection time: **UI setting > config `port`/`endpoint` > discovery > 8000**.
+A UI port pins the endpoint (`http://<host>:<port><path>`), so the bridge cannot attach to a
+different editor by accident; setting it calls `invalidate()`, so the next call uses it without a
+DSH restart.
+
+Measured end-to-end through the Host (the settings file written externally, then the plugin row
+recomposed with `plugin_manager set_plugin include:ue5`):
+
+```
+settings file: {"mcpPort": 9000}     (UTF-8 BOM written by PowerShell — see the defect below)
+ue_status:  connected false, attempts: [ { url: http://127.0.0.1:9000/mcp, source: ui-port, ok: false,
+                                           errorCode: editor_not_running, message: "… (ECONNREFUSED)" } ]
+            problem.hint: "The endpoint http://127.0.0.1:9000/mcp built from the plugin panel's port did not
+                           answer. Start the editor, or set a different port from the panel / with /ue-port."
+
+settings file: {"mcpPort": 8000}     (no BOM)
+ue_status:  connected true, source: "ui-port", attempts: [ { url: http://127.0.0.1:8000/mcp, source: ui-port, ok: true } ]
+
+settings file deleted, plugin row recomposed
+ue_list_tools: ok true, toolCount 4  (endpoint rediscovered from the user ini on 8000)
+```
+
+Defect found during this verification: `Set-Content -Encoding utf8` in Windows PowerShell writes a
+byte-order mark, `JSON.parse` rejected it and the setting was silently ignored. `loadSettings()` now
+strips a leading U+FEFF before parsing, so an editor that saves with a BOM does not disable the
+feature.
+
+### 12.5 Load and compatibility checks
+
+- `plugin_manager set_plugin include:ue5 enabled:true` → `application: applied`, `warnings: []`.
+  Disabling and re-enabling the row re-applied the new code each time
+  (`ue_status.pluginVersion: "0.3.0"`).
+- `dsh --profile desktop --dump-config` is **not available for this profile**: the CLI rejects the
+  name by design (`error: profile "desktop" is managed exclusively by the Electron application`).
+  The retired-key check was therefore done on the live composition instead:
+  - `cordis_inspect Config.listConfigs` lists the live entries; `agent-loop` (`include:agent-loop`)
+    is present with a `schema` whose `agents` property is described as
+    “Deprecated and ignored. Create and resume Agents through ctx.agents.” (0.3.0-rc.2 no longer
+    rejects it, but the plugin does not set it);
+  - the plugin row `include:ue5` is present with Config status `absent` (the plugin has no `Config`
+    schema; it validates its own config);
+  - the profile files (`cordis.patch.yml`, `cordis.yml`, `package.json`) and the bundle patch contain
+    no `agents`, `tool-office` or `tool-executor-*` keys.
+- No `skipping profile bundle`, `disabling profile plugin`, `Unsupported engine` or `invalid plugin`
+  message was observed: the row applied with empty warnings, its tools registered (`ue_status`
+  reports 0.3.0) and its client slot occupant is active. Desktop writes no accessible log file at
+  this installation, so this is observed through `plugin_manager` results and live inspection, not
+  through a log transcript.
+
+### 12.6 Tool regression after the upgrade
+
+`node scripts/verify-ue.mjs --endpoint http://127.0.0.1:8000/mcp` under the DSH 0.3.0-rc.2 Node
+runtime: **13/13 checks passed, exit code 0** (same checks as §11.2).
+
+### 12.7 Limits of this round
+
+- **No browser control.** The panel was verified through JavaScript syntax, manifest validation and
+  the live slot registration (occupant active). Clicking the pill, the two options, the port input
+  and the rendered result **were not observed in a running page**, and no screenshot exists.
+- The UI→Host hop (`ctx.remote.commands.execute`) was not executed from a real page. Its Host side
+  was tested directly (the command handlers above), and the client code calls the shipped
+  `commands.execute` namespace exactly as the shipped session controller does
+  (`this.remote.commands.execute(sessionId, line, [])`).
+- Theme rendering (light/dark) and locale switching were not visually checked.
+- `dsh --profile desktop --dump-config` cannot be run (app-managed profile), as recorded in §12.5.
+
+### 12.8 UI/UX review round (subagent, read-only) and fixes
+
+A separate reviewer examined `client.js`, `src/commands.ts`, `src/probe.ts` and the README section
+against the user's goal. It had no browser either, and it probed the built `dist/probe.js` with stub
+HTTP servers. Its findings and what changed:
+
+1. **Failure classes were not really distinguished (fixed, regression-tested).**
+   `connectToEditor` collapses "every candidate failed" into `editor_not_running`; the auth/protocol
+   cause lives only on `attempts[].errorCode`. The first version mapped that aggregate to
+   `unreachable`, so HTTP 401 and a broken handshake both read "端口不可达". `src/probe.ts` now reads
+   the attempt record and maps it: `ue_http_error`/`ue_rpc_error` with 401/403 → `auth`;
+   protocol/RPC/HTTP (other) → `protocol`; `ue_timeout` → `timeout`; `editor_not_running` →
+   `unreachable`; a completed handshake with an empty `tools/list` → `empty`. Stub-server results
+   (local servers, no editor):
+
+   ```
+   401 auth                             -> ok=false failure=auth
+   403 auth                             -> ok=false failure=auth
+   500 html                             -> ok=false failure=protocol
+   200 not-json                         -> ok=false failure=protocol
+   initialize without session header    -> ok=false failure=protocol
+   tools/list empty                     -> ok=false failure=empty
+   tools/list ok                        -> ok=true
+   closed port                          -> ok=false failure=unreachable
+   ```
+
+   The failure detail shown after the reason is now labelled “详情 / details” (it is the transport's
+   own attempt text, not always an engine sentence).
+2. **Each click adds a command row to the conversation (accepted, documented).** The session
+   command surface logs `command/run` + `command/done`; that is how a Client-callable Host entry
+   point works for a bundle with no RPC dependency. README §6 now says so. `/ue-port` is only
+   queried the first time the port input opens per session; a remembered port avoids the extra
+   round trip.
+3. **The inline panel grows the dock (kept, per the client-plugin guide).** The panel stays in the
+   slot's flow instead of portaling — the guide asks a first version to stay in the slot, and a
+   floating layer would need positioning relative to the docked composer that cannot be verified
+   here. Width is now `min(420px, 100%)` with `box-sizing: border-box` so it cannot overflow.
+4. **Port-load state was invisible and racy (fixed).** “读取中…” is shown while the current port is
+   fetched, the input and Apply are disabled until it is known, the input is focused once ready,
+   Apply is disabled after a failed load, Enter submits, and the known port is remembered so the
+   input is not overwritten by a late reply. A “清除 UI 设置” row resets the UI override from the
+   panel (it previously needed `/ue-port reset`).
+5. **Locale (fixed).** The Client derives `--lang=zh|en` from the active locale and passes it to
+   the commands; result text is now produced in both languages
+   (`连接正常：…（…）` / `Connection OK: … (…)`, `连接失败：…` / `Connection failed: …`). The
+   browser labels stay in the Client locale namespace.
+6. **State edges (fixed).** `sessionId` is checked for null/empty, the copy no longer says
+   "verify" for the port action, a session change resets the panel, and a request sequence number
+   makes stale replies (a closed/reopened panel, a switched session) no-ops.
+7. **Accessibility (improved).** The pill has `aria-expanded`/`aria-controls` and a tooltip; the
+   panel is a labelled group with `aria-busy`; the status live region is always mounted; the input
+   has `aria-invalid`; Escape closes the panel and returns focus to the pill; buttons are real
+   `<button>` elements.
+8. **Host-pill consistency (improved).** The pill is now borderless, uses the secondary label token,
+   gains the expanded/hover background, a focus-visible ring and the host’s smaller radius; styles
+   are component-local CSS rendered as a `<style>` element (so unmounting removes them) and use
+   only `--dsw-alias-*` tokens.
+9. **Label (changed).** The pill reads “UE MCP” in both languages with a tooltip (“验证连接或设置
+   虚幻引擎 MCP 端口”); “虚幻引擎” alone read like an engine launcher.
+
+Still unverified without a browser: actual clicks, the layout shift of the inline panel, the
+command row appearing in the chat, screen-reader announcement and focus behaviour, and light/dark
+rendering.
+
+---
+
+## 13. Composer card restyled after the "Token usage" dialog (plugin 0.3.0, 2026-12-15)
+
+The composer entry's second-level menu was rebuilt as a single-layer floating card. The reference
+read for this round is the shipped Token-usage dialog:
+`dsh-client-ui-chat/src/client/chat/stat-dialog.ts` + `stat-dialog.module.css` (surface, header,
+rule, key/value grid) and `StatsPills.module.css` (the borderless trigger pill).
+
+### 13.1 What changed
+
+| File | Change |
+|---|---|
+| `client.js` | Rewritten panel: a portaled fixed card (`--dsw-specific-menu`, `--dsw-elevation-prominent` with `--dsw-elevation-stroke-color: border-l1`, `--dsw-radius-lg`, `--dsw-menu-backdrop-filter`, 16px padding, 12/18px type) anchored 8px above the pill; header with 16px line icon + title + one-word summary; 1px hairline rule; `minmax(76px, auto) minmax(0, 1fr)` key/value grid with right-aligned values, tabular numerals and a monospace class for numeric cells; status row with a state dot; footer of borderless text actions (验证连接 / 设置端口); 设置端口 swaps the port cell for an inline number input and the footer for 确定 / 取消; outside-pointerdown, Escape and re-clicking the pill close it; opening runs one check only when there is no successful result yet. The entry pill now follows `StatsPills.module.css` (14px icon, tertiary label, hover/expanded `--dsw-alias-interactive-bg-hover`, `--dsw-radius-sm`). No "收起" text button, no token/cache fields. |
+| `src/commands.ts` | `parseCommandInput` also accepts `--json`; `/ue-verify --json` returns `{ ok, url, port, portSource, failure?, detail?, service?, version?, protocol?, tools?, toolSearchMode? }`; `/ue-port --json` returns `{ ok, action, port, portSource, url, message? }`. Text output for typed commands is unchanged. |
+
+Nothing else changed: `probe.ts`, `settings.ts`, `index.ts`, the six tools and the port storage are
+untouched, so connection verification (real `initialize` + `tools/list`, failure classes), the port
+setting (UI > config > discovery > 8000) and the settings file behave exactly as in §12.
+
+### 13.2 Checks run
+
+```
+node --check client.js                       -> exit 0
+node scripts/build.mjs                       -> 7 modules, 179029 bytes, zero runtime dependencies
+node scripts/verify-ue.mjs --endpoint …8000  -> 13/13 checks passed, exit 0
+```
+
+`/ue-verify --json` (live editor) and `/ue-port --json` (closed port, invalid input, reset):
+
+```
+{"ok":true,"url":"http://127.0.0.1:8000/mcp","port":8000,"portSource":"default","service":"unreal-mcp","version":"5.9.0-61469031","protocol":"2025-11-25","tools":4,"toolSearchMode":true}
+{"ok":true,"action":"show","port":8000,"portSource":"default","url":"http://127.0.0.1:8000/mcp"}
+{"ok":true,"action":"set","port":8123,"portSource":"ui","url":"http://127.0.0.1:8123/mcp"}
+{"ok":false,"url":"http://127.0.0.1:8123/mcp","port":8123,"portSource":"ui","failure":"unreachable","detail":"http://127.0.0.1:8123/mcp [verification] editor_not_running: … (ECONNREFUSED)"}
+{"ok":false,"action":"invalid","message":"端口必须是 1-65535 的整数：abc","port":8123,"portSource":"ui","url":"http://127.0.0.1:8123/mcp"}
+{"ok":true,"action":"reset","port":8000,"portSource":"default","url":"http://127.0.0.1:8000/mcp"}
+```
+
+Live client slot after the client bundle reload:
+
+```
+conversation.composer.dock occupants: activity (order 0), usage (order 1),
+  unreal-engine-connection (order 5, active: true)
+```
+
+`plugin_manager set_plugin include:ue5 enabled:false/true` → `application: applied, warnings: []`
+each time; the card's entry is still the registered slot occupant.
+
+### 13.3 Limits
+
+- No browser control: rendering of the card, its position above the pill, click-outside/Escape
+  dismissal, hover/focus states and light/dark contrast were **not observed** in a running page.
+  The card's markup, styles and behavior were checked by syntax validation, the live slot
+  registration and code review only.
+- The first open of a session runs one verification command (one chat command row); subsequent
+  opens reuse the cached result until the status is no longer ok or the user clicks 验证连接.
+- The 设置端口 flow updates the port through `/ue-port <n> --json` and then re-verifies with
+  `/ue-verify --json`; this produces command rows in the session log, as documented in README §6.
+
+### 13.4 Review round (subagent, read-only) and fixes
+
+A reviewer compared `client.js` with the reference CSS and the requirements. It could not render
+the page either; its findings were static-analysis and stub tests. What was fixed:
+
+- **Focus order.** The card is portaled to the end of `body`, so Tab stayed in the dock; opening
+  left focus on the pill, and disabling the focused control dropped focus to `body`. The card now
+  has `tabIndex=-1` and takes focus on open (and after a mode swap drops the focused control);
+  closing from inside the card returns focus to the pill; actions use `aria-disabled` with the
+  click ignored while busy instead of the `disabled` attribute, and the port input is never
+  disabled, so focus is retained.
+- **Stale `busy` reset.** `busy` was cleared before checking whether a reply was superseded, so a
+  session switch could unlock the actions mid-check. `busy` is now cleared only for the current
+  ticket (a superseded reply returns without touching state).
+- **Stale "connected" after a port change.** The old `ok` survived the port update. Changing the
+  port now resets the status to unverified (port/url only) before the automatic re-verification, so
+  a command-level verify failure cannot leave "connected" on the card.
+- **Keyboard activation did not close the card.** The dismiss listener was pointerdown-only; a
+  capture `click` listener (as in the reference `stat-dialog.ts`) was added.
+- **自动验证期间无法设置端口.** 验证连接 ignores clicks while busy, but 设置端口 stays available; if
+  the current port is not known yet, opening the port editor asks `/ue-port --json` and never
+  overwrites text the user already typed.
+- **English failure text was truncated.** English reasons are shorter (`unreachable`,
+  `auth failed`, `handshake`, …) and the status cell's `title` carries the full status text plus
+  the transport detail.
+- **Geometry/parity details.** The header rule now uses the reference geometry
+  (`0.5px border-l2`); `max-height` honours `--dsh-frame-overlay-top`; hover styles are gated by
+  `(hover:hover)`; action targets are 24px tall; the port field is a text input with
+  `inputMode="numeric"` (no native spinners, no invalid state on an empty field); element ids come
+  from `React.useId` so a second slot instance cannot collide; the header summary shows `:<port>`
+  once known, so the connection state is stated once in the card instead of being repeated in the
+  header and the status row.
+
+Re-checked after these fixes: `node --check client.js` exit 0, build 7 modules / 179112 bytes,
+`scripts/verify-ue.mjs` 13/13 exit 0, the composer-dock occupant still active, and the JSON command
+outputs unchanged.

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Unreal Engine 5.9 Bridge",
-    "description": "Lists and calls the tools exposed by a running UE 5.9 editor's built-in MCP server, so the agent can inspect logs, actors, assets, and Blueprints without leaving the editor."
+    "description": "Lists and calls the tools exposed by a running UE 5.9 editor's built-in MCP server, and adds a composer button that verifies the connection and sets the MCP port."
   }
 }
